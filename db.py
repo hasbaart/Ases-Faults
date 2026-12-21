@@ -376,11 +376,14 @@ def fetch_head_to_head(
     for player, opp, match_idx, surf, m_date, tourney, src_key in rows:
         src = str(src_key or "")
         parts = src.split(":")
-        # Deduplikacja po meczu (bez rozbicia na W/L oraz aces/df)
         if len(parts) >= 3:
             match_key = f"{parts[0]}:{parts[1]}:{parts[2]}"
         else:
-            match_key = f"{m_date}:{match_idx}:{min(str(player).lower(), str(opp).lower())}:{max(str(player).lower(), str(opp).lower())}"
+            match_key = (
+                f"{m_date}:{match_idx}:"
+                f"{min(str(player).lower(), str(opp).lower())}:"
+                f"{max(str(player).lower(), str(opp).lower())}"
+            )
 
         if match_key in seen_keys:
             continue
@@ -432,3 +435,37 @@ def fetch_head_to_head(
         "surface_wins_b": surface_wins_b,
         "matches": matches,
     }
+
+
+def fetch_head_to_head_series(
+    player: str,
+    opponent: str,
+    metric: str,
+    surface: str | None = None,
+    limit: int | None = None,
+    db_path: Path = DB_PATH,
+) -> list[float]:
+    """
+    Zwraca serię wartości (aces / df) dla `player` w bezpośrednich meczach
+    przeciwko `opponent`, posortowaną od najnowszych.
+    """
+    ensure_wta_import_schema(db_path)
+    query = """
+        SELECT value
+        FROM player_match_stats
+        WHERE LOWER(player) = LOWER(?)
+          AND LOWER(opponent) = LOWER(?)
+          AND LOWER(metric) = LOWER(?)
+    """
+    params: list[object] = [player.strip(), opponent.strip(), metric.strip()]
+    if surface and surface.strip():
+        query += " AND LOWER(surface) = LOWER(?)"
+        params.append(surface.strip())
+    query += " ORDER BY match_idx DESC, id DESC"
+    if limit is not None and limit > 0:
+        query += " LIMIT ?"
+        params.append(int(limit))
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [float(r[0]) for r in rows]
