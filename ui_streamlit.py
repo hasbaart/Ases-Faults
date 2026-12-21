@@ -19,6 +19,7 @@ from db import (
 ROOT_DIR = Path(__file__).resolve().parent
 WTA_DIR = ROOT_DIR / "data" / "wta"
 MIN_SAMPLE = 10
+CUSTOM_PLAYER_OPTION = "Wpisz ręcznie..."
 
 SCHEDULE: list[dict[str, str]] = [
     {
@@ -191,6 +192,26 @@ def main() -> None:
 
     _render_court_banner(selected_match, surface_rows_count)
 
+    match_players = [
+        p for p in (selected_match.get("p1", "").strip(), selected_match.get("p2", "").strip()) if p
+    ]
+    player_options = [*match_players, CUSTOM_PLAYER_OPTION]
+
+    selected_player_choice = st.selectbox(
+        "Zawodniczka (z wybranego meczu)",
+        options=player_options,
+        key=f"calc_player_select_{match_idx}",
+    )
+    if selected_player_choice == CUSTOM_PLAYER_OPTION:
+        active_player = st.text_input(
+            "Zawodniczka (wpisz ręcznie)",
+            value="",
+            placeholder="np. Diana Shnaider",
+            key=f"calc_player_custom_{match_idx}",
+        )
+    else:
+        active_player = selected_player_choice
+
     with st.sidebar:
         st.subheader("Baza WTA (per kort)")
         st.caption(f"Wszystkie rekordy: {_count_stats_rows()}")
@@ -204,7 +225,7 @@ def main() -> None:
         if st.button(f"Dociągnij tylko {match_surface_db}", use_container_width=True):
             stats = _sync_for_match_surface(
                 surface=match_surface_db,
-                player=st.session_state.get("calc_player"),
+                player=active_player,
                 scope_player=scope_player,
             )
             st.success(
@@ -224,7 +245,7 @@ def main() -> None:
 
     st.subheader("Kalkulator linii")
     players_on_surface = _list_players(match_surface_db)
-    query_player = (st.session_state.get("calc_player") or "").strip().lower()
+    query_player = (active_player or "").strip().lower()
     needle = query_player if query_player else "diana"
     matches_hint = [p for p in players_on_surface if needle in p.lower()]
     if matches_hint:
@@ -238,11 +259,7 @@ def main() -> None:
     )
 
     with st.form("line_calculator"):
-        player = st.text_input(
-            "Zawodniczka",
-            value=selected_match["p1"],
-            key="calc_player",
-        )
+        st.caption(f"Wybrana zawodniczka: **{active_player or '—'}**")
         metric = st.selectbox("Metryka", options=["aces", "df"])
         surface = st.selectbox(
             "Nawierzchnia",
@@ -271,13 +288,18 @@ def main() -> None:
         submitted = st.form_submit_button("Policz")
 
     if submitted:
+        player_clean = (active_player or "").strip()
+        if not player_clean:
+            st.warning("Wpisz lub wybierz zawodniczkę przed przeliczeniem.")
+            return
+
         norm_surface = _normalize_db_surface(surface)
         if auto_fetch_surface and _count_stats_rows(norm_surface) == 0:
-            _sync_for_match_surface(surface=norm_surface, player=player, scope_player=False)
+            _sync_for_match_surface(surface=norm_surface, player=player_clean, scope_player=False)
 
         limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
         series = fetch_player_series(
-            player=player.strip(),
+            player=player_clean,
             metric=metric,
             surface=norm_surface,
             limit=limit_arg,
@@ -311,7 +333,7 @@ def main() -> None:
                 insert_result_log(
                     payload={
                         "match_id": f"2026-12-21-{match_idx}",
-                        "player": player.strip(),
+                        "player": player_clean,
                         "metric": metric,
                         "surface": norm_surface,
                         "line": float(line),
