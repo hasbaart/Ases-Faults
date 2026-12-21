@@ -18,13 +18,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Download selected WTA CSV files
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p data/wta
           BASE_URL="https://raw.githubusercontent.com/Aneeshers/tennis-sackmann-archive/main/wta"
-
           for year in ${{ inputs.years }}; do
             file="wta_matches_${year}.csv"
             echo "Pobieranie ${file}..."
@@ -32,18 +36,19 @@ jobs:
             head -n 1 "data/wta/${file}"
           done
 
+      - name: Build tournament profiles
+        run: python build_tournament_profiles.py
+
       - name: Commit changes if any
         shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add data/wta
+          git add data/wta data/tournaments_profile.csv
           if git diff --cached --quiet; then
-            echo "Brak zmian w data/wta — pomijam commit."
+            echo "Brak zmian w data/wta ani data/tournaments_profile.csv - pomijam commit."
             exit 0
           fi
-
-          git commit -m "chore: sync WTA CSVs (${{ inputs.years }})"
+          git commit -m "chore: sync WTA CSVs (${{ inputs.years }}) + tournament profiles"
           git push
