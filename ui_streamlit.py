@@ -71,6 +71,27 @@ def _count_stats_rows(surface: str | None = None) -> int:
         return int(row[0]) if row else 0
 
 
+@st.cache_data(show_spinner=False)
+def _list_players(surface: str | None = None) -> list[str]:
+    ensure_wta_import_schema(DB_PATH)
+    with get_connection(DB_PATH) as conn:
+        if surface:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT player
+                FROM player_match_stats
+                WHERE LOWER(surface) = LOWER(?)
+                ORDER BY player
+                """,
+                (surface.strip(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT player FROM player_match_stats ORDER BY player"
+            ).fetchall()
+    return [str(r[0]) for r in rows if r and r[0]]
+
+
 def _sync_for_match_surface(
     surface: str,
     player: str | None = None,
@@ -86,6 +107,7 @@ def _sync_for_match_surface(
             player=target_player,
         )
     _count_stats_rows.clear()
+    _list_players.clear()
     return stats
 
 
@@ -94,9 +116,8 @@ def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
     tournament = match.get("tournament", "")
     profile = get_court_profile(surface=surface_raw, tournament=tournament)
 
-    tier_bar = "●" * max(1, min(5, profile.speed_tier)) + "○" * (
-        5 - max(1, min(5, profile.speed_tier))
-    )
+    tier = max(1, min(5, int(profile.speed_tier)))
+    tier_bar = "●" * tier + "○" * (5 - tier)
 
     with st.container(border=True):
         top_left, top_right = st.columns([3, 1])
@@ -108,25 +129,35 @@ def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Nawierzchnia", profile.surface)
-        c2.metric("Szybkość", profile.speed_label, delta=tier_bar, delta_off=True)
+        c2.metric("Szybkość", profile.speed_label, delta=tier_bar, delta_color="off")
         c3.metric("Kozioł", profile.bounce)
 
         st.write(profile.summary)
         st.caption(f"Kontekst serwisowy: {profile.serving_note}")
 
 
-def _calc_metrics(values: list[float], line: float, odds: float) -> dict[str, float | int | str]:
-    n = len(values)
+def _calc_metrics(
+    values: list[float],
+    line: float,
+    odds: float,
+    limit_matches: int = 0,
+) -> dict[str, float | int | str]:
+    effective_values = values[:limit_matches] if limit_matches > 0 else values
+    n = len(effective_values)
     if n == 0:
         return {"status": "NO_DATA", "n": 0}
     if n < MIN_SAMPLE:
-        return {"status": "SKIP_LOW_SAMPLE", "n": n, "avg": sum(values) / n}
+        return {
+            "status": "SKIP_LOW_SAMPLE",
+            "n": n,
+            "avg": sum(effective_values) / n,
+        }
 
-    hits = sum(1 for v in values if v > line)
+    hits = sum(1 for v in effective_values if v > line)
     p = hits / n
     fair_odds = (1.0 / p) if p > 0 else math.inf
     ev_pct = (p * odds - 1.0) * 100.0
-    avg = sum(values) / n
+    avg = sum(effective_values) / n
     return {
         "status": "OK",
         "n": n,
@@ -158,7 +189,6 @@ def main() -> None:
     match_surface_db = _normalize_db_surface(selected_match["surface"])
     surface_rows_count = _count_stats_rows(match_surface_db)
 
-    # Baner z informacjami o korcie na samej górze listy meczów / kalkulatora
     _render_court_banner(selected_match, surface_rows_count)
 
     with st.sidebar:
@@ -186,12 +216,20 @@ def main() -> None:
             with st.spinner("Importuję wszystkie nawierzchnie..."):
                 stats = import_wta_archive_dir(WTA_DIR, DB_PATH)
             _count_stats_rows.clear()
+            _list_players.clear()
             st.success(
                 f"Pliki: {stats['files']} | Dodano: {stats['inserted']} | "
                 f"Duplikaty: {stats['skipped_duplicates']}"
             )
 
     st.subheader("Kalkulator linii")
+    players_on_surface = _list_players(match_surface_db)
+    query_player = (st.session_state.get("calc_player") or "").strip().lower()
+    needle = query_player if query_player else "diana"
+    matches_hint = [p for p in players_on_surface if needle in p.lower()]
+    if matches_hint:
+        st.caption(f"Dopasowania ({needle}): " + ", ".join(matches_hint[:8]))
+
     surface_options = ["Hard", "Clay", "Grass", "Carpet"]
     default_surface_idx = (
         surface_options.index(match_surface_db)
@@ -218,8 +256,9 @@ def main() -> None:
         limit_matches = st.number_input(
             "Limit ostatnich meczów (0 = wszystkie)",
             min_value=0,
-            value=0,
-            step=1,
+            max_value=200,
+            value=20,
+            step=5,
         )
         line = st.number_input("Linia", min_value=0.0, value=6.5, step=0.5, format="%.2f")
         odds = st.number_input(
@@ -236,7 +275,7 @@ def main() -> None:
         if auto_fetch_surface and _count_stats_rows(norm_surface) == 0:
             _sync_for_match_surface(surface=norm_surface, player=player, scope_player=False)
 
-        limit_arg = None if limit_matches == 0 else int(limit_matches)
+        limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
         series = fetch_player_series(
             player=player.strip(),
             metric=metric,
@@ -244,7 +283,12 @@ def main() -> None:
             limit=limit_arg,
             db_path=DB_PATH,
         )
-        res = _calc_metrics(series, line=float(line), odds=float(odds))
+        res = _calc_metrics(
+            series,
+            line=float(line),
+            odds=float(odds),
+            limit_matches=int(limit_matches),
+        )
 
         if res["status"] == "NO_DATA":
             st.warning("NO_DATA — brak danych w bazie dla tej kombinacji.")
