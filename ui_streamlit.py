@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 from court_profiles import get_court_profile
@@ -161,15 +160,6 @@ def _render_match_comparison(match: dict[str, str], surface_db: str) -> None:
                     f"n={st_data['df_n']}",
                     delta_color="off",
                 )
-
-        chart_df = pd.DataFrame(
-            {
-                "Zawodniczka": [p1, p2],
-                "Asy (średnia)": [s1["aces_avg"], s2["aces_avg"]],
-                "DF (średnia)": [s1["df_avg"], s2["df_avg"]],
-            }
-        ).set_index("Zawodniczka")
-        st.bar_chart(chart_df)
 
         all_years = sorted(
             {y["year"] for y in s1["yearly"]} | {y["year"] for y in s2["yearly"]},
