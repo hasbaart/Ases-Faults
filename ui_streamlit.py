@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+
+import pandas as pd
 import streamlit as st
 
 from court_profiles import get_court_profile
@@ -9,6 +11,7 @@ from db import (
     DB_PATH,
     ensure_wta_import_schema,
     fetch_player_series,
+    fetch_player_yearly_summary,
     get_connection,
     import_wta_archive_dir,
     init_db,
@@ -112,6 +115,93 @@ def _sync_for_match_surface(
     return stats
 
 
+def _render_match_comparison(match: dict[str, str], surface_db: str) -> None:
+    p1 = match["p1"].strip()
+    p2 = match["p2"].strip()
+
+    def _stats_for(player: str) -> dict[str, object]:
+        aces = fetch_player_series(player, "aces", surface_db, limit=None, db_path=DB_PATH)
+        dfs = fetch_player_series(player, "df", surface_db, limit=None, db_path=DB_PATH)
+        yearly = fetch_player_yearly_summary(player, surface_db, db_path=DB_PATH)
+        return {
+            "aces_n": len(aces),
+            "aces_avg": (sum(aces) / len(aces)) if aces else 0.0,
+            "df_n": len(dfs),
+            "df_avg": (sum(dfs) / len(dfs)) if dfs else 0.0,
+            "yearly": yearly,
+        }
+
+    s1 = _stats_for(p1)
+    s2 = _stats_for(p2)
+
+    with st.container(border=True):
+        st.markdown(f"#### Porównanie na nawierzchni: **{surface_db}**")
+
+        if s1["aces_n"] == 0 and s2["aces_n"] == 0 and s1["df_n"] == 0 and s2["df_n"] == 0:
+            st.caption(
+                f"Brak danych w bazie dla {surface_db}. "
+                f"Użyj przycisku **Dociągnij tylko {surface_db}** w sidebarze."
+            )
+            return
+
+        col1, col2 = st.columns(2)
+        for col, name, st_data in ((col1, p1, s1), (col2, p2, s2)):
+            with col:
+                st.markdown(f"**{name}**")
+                m1, m2 = st.columns(2)
+                m1.metric(
+                    "Śr. asów",
+                    f"{st_data['aces_avg']:.2f}",
+                    f"n={st_data['aces_n']}",
+                    delta_color="off",
+                )
+                m2.metric(
+                    "Śr. DF",
+                    f"{st_data['df_avg']:.2f}",
+                    f"n={st_data['df_n']}",
+                    delta_color="off",
+                )
+
+        chart_df = pd.DataFrame(
+            {
+                "Zawodniczka": [p1, p2],
+                "Asy (średnia)": [s1["aces_avg"], s2["aces_avg"]],
+                "DF (średnia)": [s1["df_avg"], s2["df_avg"]],
+            }
+        ).set_index("Zawodniczka")
+        st.bar_chart(chart_df)
+
+        all_years = sorted(
+            {y["year"] for y in s1["yearly"]} | {y["year"] for y in s2["yearly"]},
+            reverse=True,
+        )
+        if all_years:
+            st.caption("Dane z poprzednich lat (kliknij rok, aby rozwinąć):")
+            y1_map = {y["year"]: y for y in s1["yearly"]}
+            y2_map = {y["year"]: y for y in s2["yearly"]}
+            for yr in all_years:
+                with st.expander(f"Rok {yr} ({surface_db})", expanded=False):
+                    ec1, ec2 = st.columns(2)
+                    for ecol, name, ymap in ((ec1, p1, y1_map), (ec2, p2, y2_map)):
+                        row = ymap.get(yr)
+                        with ecol:
+                            st.markdown(f"**{name}**")
+                            if not row:
+                                st.caption("Brak meczów w bazie.")
+                            else:
+                                a_txt = (
+                                    f"{row['aces_avg']:.2f} (n={row['aces_n']})"
+                                    if row["aces_avg"] is not None
+                                    else "—"
+                                )
+                                d_txt = (
+                                    f"{row['df_avg']:.2f} (n={row['df_n']})"
+                                    if row["df_avg"] is not None
+                                    else "—"
+                                )
+                                st.write(f"Asy: **{a_txt}** · DF: **{d_txt}**")
+
+
 def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
     surface_raw = match.get("surface", "Hard")
     tournament = match.get("tournament", "")
@@ -190,10 +280,16 @@ def main() -> None:
     match_surface_db = _normalize_db_surface(selected_match["surface"])
     surface_rows_count = _count_stats_rows(match_surface_db)
 
+    _render_match_comparison(selected_match, match_surface_db)
     _render_court_banner(selected_match, surface_rows_count)
 
     match_players = [
-        p for p in (selected_match.get("p1", "").strip(), selected_match.get("p2", "").strip()) if p
+        p
+        for p in (
+            selected_match.get("p1", "").strip(),
+            selected_match.get("p2", "").strip(),
+        )
+        if p
     ]
     player_options = [*match_players, CUSTOM_PLAYER_OPTION]
 
@@ -295,7 +391,11 @@ def main() -> None:
 
         norm_surface = _normalize_db_surface(surface)
         if auto_fetch_surface and _count_stats_rows(norm_surface) == 0:
-            _sync_for_match_surface(surface=norm_surface, player=player_clean, scope_player=False)
+            _sync_for_match_surface(
+                surface=norm_surface,
+                player=player_clean,
+                scope_player=False,
+            )
 
         limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
         series = fetch_player_series(
