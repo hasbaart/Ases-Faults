@@ -1,9 +1,15 @@
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 import streamlit as st
 
-from app import calc_ev, calc_fair_odds, calc_over_probability, MIN_SAMPLE
+from analytics import MIN_SAMPLE, calc_ev, calc_fair_odds, calc_over_probability
 from db import (
     DB_PATH,
     fetch_matches_by_date,
@@ -19,8 +25,8 @@ init_db(DB_PATH)
 
 # Jeśli na świeżym kontenerze baza jest pusta, zasiej ją z testowych CSV
 if not fetch_player_series("Player A", "aces", "Hard", db_path=DB_PATH):
-    import_matches_csv(Path("data/sample_matches.csv"), DB_PATH)
-    import_stats_csv(Path("data/player_stats.csv"), DB_PATH)
+    import_matches_csv(ROOT_DIR / "data/sample_matches.csv", DB_PATH)
+    import_stats_csv(ROOT_DIR / "data/player_stats.csv", DB_PATH)
 
 st.title("Ases-Faults (WTA)")
 today_str = date.today().isoformat()
@@ -45,7 +51,9 @@ with st.form("calc_form"):
     player = st.text_input("Zawodniczka", value="Player A")
     metric = st.selectbox("Metryka", ["aces", "df"])
     surface = st.selectbox("Nawierzchnia", ["Hard", "Clay", "Grass"])
-    limit_input = st.number_input("Limit ostatnich meczów (0 = wszystkie)", min_value=0, value=0, step=1)
+    limit_input = st.number_input(
+        "Limit ostatnich meczów (0 = wszystkie)", min_value=0, value=0, step=1
+    )
     line = st.number_input("Linia", min_value=0.0, value=6.5, step=0.5)
     odds = st.number_input("Kurs bukmachera", min_value=1.01, value=1.90, step=0.05)
     submitted = st.form_submit_button("Policz")
