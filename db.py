@@ -29,11 +29,13 @@ def init_db(db_path: Path = DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS player_match_stats (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 player TEXT NOT NULL,
+                opponent TEXT,
                 match_idx INTEGER NOT NULL,
                 surface TEXT NOT NULL,
                 metric TEXT NOT NULL,
                 value REAL NOT NULL,
                 match_date TEXT,
+                tourney_name TEXT,
                 source_key TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
@@ -76,8 +78,12 @@ def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
             r[1]
             for r in cur.execute("PRAGMA table_info(player_match_stats)").fetchall()
         }
+        if "opponent" not in cols:
+            cur.execute("ALTER TABLE player_match_stats ADD COLUMN opponent TEXT")
         if "match_date" not in cols:
             cur.execute("ALTER TABLE player_match_stats ADD COLUMN match_date TEXT")
+        if "tourney_name" not in cols:
+            cur.execute("ALTER TABLE player_match_stats ADD COLUMN tourney_name TEXT")
         if "source_key" not in cols:
             cur.execute("ALTER TABLE player_match_stats ADD COLUMN source_key TEXT")
         cur.execute(
@@ -141,6 +147,7 @@ def import_wta_archive_dir(
                 summary["rows_seen"] += 1
 
                 tourney_date = (row.get("tourney_date") or "").strip()
+                tourney_name = (row.get("tourney_name") or "").strip()
                 match_num = (row.get("match_num") or str(idx)).strip()
                 surface = (row.get("surface") or "Unknown").strip() or "Unknown"
 
@@ -156,13 +163,13 @@ def import_wta_archive_dir(
                 loser = (row.get("loser_name") or "").strip()
 
                 entries = [
-                    (winner, "W", "aces", _parse_stat_int(row.get("w_ace"))),
-                    (winner, "W", "df", _parse_stat_int(row.get("w_df"))),
-                    (loser, "L", "aces", _parse_stat_int(row.get("l_ace"))),
-                    (loser, "L", "df", _parse_stat_int(row.get("l_df"))),
+                    (winner, loser, "W", "aces", _parse_stat_int(row.get("w_ace"))),
+                    (winner, loser, "W", "df", _parse_stat_int(row.get("w_df"))),
+                    (loser, winner, "L", "aces", _parse_stat_int(row.get("l_ace"))),
+                    (loser, winner, "L", "df", _parse_stat_int(row.get("l_df"))),
                 ]
 
-                for player, side, metric, val in entries:
+                for player, opp, side, metric, val in entries:
                     if not player or val is None:
                         continue
                     if allowed_players and player.lower() not in allowed_players:
@@ -174,11 +181,13 @@ def import_wta_archive_dir(
                     batch.append(
                         (
                             player,
+                            opp,
                             date_idx,
                             surface,
                             metric,
                             float(val),
                             tourney_date,
+                            tourney_name,
                             source_key,
                         )
                     )
@@ -192,8 +201,8 @@ def import_wta_archive_dir(
         cur.executemany(
             """
             INSERT OR IGNORE INTO player_match_stats
-                (player, match_idx, surface, metric, value, match_date, source_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (player, opponent, match_idx, surface, metric, value, match_date, tourney_name, source_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             batch,
         )
@@ -315,3 +324,111 @@ def fetch_player_yearly_summary(
             entry["df_avg"] = float(avg_val)
 
     return sorted(by_year.values(), key=lambda x: str(x["year"]), reverse=True)
+
+
+def fetch_head_to_head(
+    player_a: str,
+    player_b: str,
+    surface: str | None = None,
+    db_path: Path = DB_PATH,
+) -> dict[str, object]:
+    """
+    Zwraca bezpośredni bilans meczów (H2H) między player_a i player_b:
+    - ogólna liczba meczów i wygranych
+    - liczba meczów i wygranych na wskazanej nawierzchni
+    - listę spotkań posortowaną od najnowszych
+    """
+    ensure_wta_import_schema(db_path)
+    a_norm = player_a.strip().lower()
+    b_norm = player_b.strip().lower()
+    surf_norm = (surface or "").strip().lower()
+
+    query = """
+        SELECT
+            player,
+            opponent,
+            match_idx,
+            surface,
+            match_date,
+            tourney_name,
+            source_key
+        FROM player_match_stats
+        WHERE opponent IS NOT NULL
+          AND (
+              (LOWER(player) = ? AND LOWER(opponent) = ?)
+              OR (LOWER(player) = ? AND LOWER(opponent) = ?)
+          )
+        ORDER BY match_idx DESC, id DESC
+    """
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, (a_norm, b_norm, b_norm, a_norm)).fetchall()
+
+    seen_keys: set[str] = set()
+    matches: list[dict[str, str]] = []
+
+    total_matches = 0
+    wins_a = 0
+    wins_b = 0
+    surface_matches = 0
+    surface_wins_a = 0
+    surface_wins_b = 0
+
+    for player, opp, match_idx, surf, m_date, tourney, src_key in rows:
+        src = str(src_key or "")
+        parts = src.split(":")
+        # Deduplikacja po meczu (bez rozbicia na W/L oraz aces/df)
+        if len(parts) >= 3:
+            match_key = f"{parts[0]}:{parts[1]}:{parts[2]}"
+        else:
+            match_key = f"{m_date}:{match_idx}:{min(str(player).lower(), str(opp).lower())}:{max(str(player).lower(), str(opp).lower())}"
+
+        if match_key in seen_keys:
+            continue
+        seen_keys.add(match_key)
+
+        side = parts[3].upper() if len(parts) >= 4 else ""
+        p_low = str(player).strip().lower()
+
+        if side == "W":
+            winner_low = p_low
+        elif side == "L":
+            winner_low = str(opp).strip().lower()
+        else:
+            winner_low = p_low
+
+        winner_is_a = winner_low == a_norm
+        winner_name = player_a.strip() if winner_is_a else player_b.strip()
+
+        total_matches += 1
+        if winner_is_a:
+            wins_a += 1
+        else:
+            wins_b += 1
+
+        surf_clean = str(surf or "").strip()
+        is_surf = bool(surf_norm and surf_clean.lower() == surf_norm)
+        if is_surf:
+            surface_matches += 1
+            if winner_is_a:
+                surface_wins_a += 1
+            else:
+                surface_wins_b += 1
+
+        matches.append(
+            {
+                "date": str(m_date or "—"),
+                "tourney": str(tourney or "Turniej WTA"),
+                "surface": surf_clean or "—",
+                "winner": winner_name,
+            }
+        )
+
+    return {
+        "total_matches": total_matches,
+        "wins_a": wins_a,
+        "wins_b": wins_b,
+        "surface_matches": surface_matches,
+        "surface_wins_a": surface_wins_a,
+        "surface_wins_b": surface_wins_b,
+        "matches": matches,
+    }
