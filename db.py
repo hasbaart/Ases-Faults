@@ -1,6 +1,8 @@
 import csv
 from pathlib import Path
 
+DB_PATH = Path("data/ases_faults.db")
+
 
 def _parse_stat_int(raw: str | None) -> int | None:
     if raw is None:
@@ -20,7 +22,10 @@ def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
     init_db(db_path)
     with get_connection(db_path) as conn:
         cur = conn.cursor()
-        cols = {r[1] for r in cur.execute("PRAGMA table_info(player_match_stats)").fetchall()}
+        cols = {
+            r[1]
+            for r in cur.execute("PRAGMA table_info(player_match_stats)").fetchall()
+        }
         if "match_date" not in cols:
             cur.execute("ALTER TABLE player_match_stats ADD COLUMN match_date TEXT")
         if "source_key" not in cols:
@@ -39,19 +44,27 @@ def import_wta_archive_dir(
     wta_dir: Path,
     db_path: Path = DB_PATH,
     surfaces: set[str] | None = None,
+    players: set[str] | None = None,
 ) -> dict[str, int]:
     """
-    Importuje wszystkie pliki wta_matches_*.csv z katalogu wta_dir.
+    Importuje pliki wta_matches_*.csv z katalogu wta_dir, opcjonalnie
+    ograniczając się do wskazanych nawierzchni (np. {"Hard"}) i zawodniczek.
     Zwraca statystyki: files, rows_seen, inserted, skipped_duplicates.
     """
     ensure_wta_import_schema(db_path)
     files = sorted(wta_dir.glob("wta_matches_*.csv"))
-    summary = {"files": len(files), "rows_seen": 0, "inserted": 0, "skipped_duplicates": 0}
+    summary = {
+        "files": len(files),
+        "rows_seen": 0,
+        "inserted": 0,
+        "skipped_duplicates": 0,
+    }
 
     if not files:
         return summary
 
-    allowed_surfaces = {s.strip().lower() for s in surfaces} if surfaces else None
+    allowed_surfaces = {s.strip().lower() for s in surfaces if s and s.strip()} if surfaces else None
+    allowed_players = {p.strip().lower() for p in players if p and p.strip()} if players else None
     batch: list[tuple] = []
 
     for csv_file in files:
@@ -67,7 +80,6 @@ def import_wta_archive_dir(
                 if allowed_surfaces and surface.lower() not in allowed_surfaces:
                     continue
 
-                # Porządek numeryczny po dacie (YYYYMMDD) -> match_idx
                 try:
                     date_idx = int(tourney_date[:8]) * 10000 + int(float(match_num))
                 except ValueError:
@@ -86,7 +98,12 @@ def import_wta_archive_dir(
                 for player, side, metric, val in entries:
                     if not player or val is None:
                         continue
-                    source_key = f"{csv_file.stem}:{tourney_date}:{match_num}:{side}:{metric}:{player}"
+                    if allowed_players and player.lower() not in allowed_players:
+                        continue
+                    source_key = (
+                        f"{csv_file.stem}:{tourney_date}:{match_num}:"
+                        f"{side}:{metric}:{player}"
+                    )
                     batch.append(
                         (
                             player,
@@ -98,6 +115,9 @@ def import_wta_archive_dir(
                             source_key,
                         )
                     )
+
+    if not batch:
+        return summary
 
     with get_connection(db_path) as conn:
         cur = conn.cursor()
@@ -116,3 +136,22 @@ def import_wta_archive_dir(
     summary["inserted"] = inserted
     summary["skipped_duplicates"] = max(0, len(batch) - inserted)
     return summary
+
+
+def sync_surface_stats(
+    surface: str,
+    wta_dir: Path = Path("data/wta"),
+    db_path: Path = DB_PATH,
+    player: str | None = None,
+) -> dict[str, int]:
+    """
+    Przełącza import na konkretny kort i dociąga do SQLite tylko dane z tej nawierzchni.
+    """
+    norm_surface = (surface or "Hard").strip()
+    players_filter = {player.strip()} if player and player.strip() else None
+    return import_wta_archive_dir(
+        wta_dir=wta_dir,
+        db_path=db_path,
+        surfaces={norm_surface},
+        players=players_filter,
+    )
