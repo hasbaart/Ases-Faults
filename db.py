@@ -1,277 +1,306 @@
 from __future__ import annotations
 
-import csv
-import sqlite3
-from contextlib import contextmanager
+import math
 from pathlib import Path
-from typing import Iterator
+import streamlit as st
 
-DB_PATH = Path("data/ases_faults.db")
+from court_profiles import get_court_profile
+from db import (
+    DB_PATH,
+    ensure_wta_import_schema,
+    fetch_player_series,
+    get_connection,
+    import_wta_archive_dir,
+    init_db,
+    insert_result_log,
+    sync_surface_stats,
+)
 
+ROOT_DIR = Path(__file__).resolve().parent
+WTA_DIR = ROOT_DIR / "data" / "wta"
+MIN_SAMPLE = 10
 
-@contextmanager
-def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-def init_db(db_path: Path = DB_PATH) -> None:
-    with get_connection(db_path) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS player_match_stats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                player TEXT NOT NULL,
-                match_idx INTEGER NOT NULL,
-                surface TEXT NOT NULL,
-                metric TEXT NOT NULL,
-                value REAL NOT NULL,
-                match_date TEXT,
-                source_key TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        cur.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_player_match_stats_lookup
-            ON player_match_stats(player, surface, metric, match_idx DESC, id DESC)
-            """
-        )
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS results_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                match_id TEXT,
-                player TEXT NOT NULL,
-                metric TEXT NOT NULL,
-                surface TEXT NOT NULL,
-                line REAL NOT NULL,
-                odds REAL NOT NULL,
-                n INTEGER NOT NULL,
-                p_hit REAL NOT NULL,
-                fair_odds REAL,
-                ev_pct REAL NOT NULL,
-                model_ver TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.commit()
+SCHEDULE: list[dict[str, str]] = [
+    {
+        "time": "14:00",
+        "tournament": "WTA Example Open",
+        "surface": "Hard",
+        "p1": "Iga Swiatek",
+        "p2": "Aryna Sabalenka",
+    },
+    {
+        "time": "16:30",
+        "tournament": "WTA Example Open",
+        "surface": "Hard",
+        "p1": "Elena Rybakina",
+        "p2": "Coco Gauff",
+    },
+    {
+        "time": "19:00",
+        "tournament": "Roland Garros Clay Session",
+        "surface": "Clay",
+        "p1": "Jasmine Paolini",
+        "p2": "Qinwen Zheng",
+    },
+]
 
 
-def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
-    """Lekka migracja pod importy archiwum WTA bez psucia istniejącego SQLite."""
-    init_db(db_path)
-    with get_connection(db_path) as conn:
-        cur = conn.cursor()
-        cols = {
-            r[1]
-            for r in cur.execute("PRAGMA table_info(player_match_stats)").fetchall()
-        }
-        if "match_date" not in cols:
-            cur.execute("ALTER TABLE player_match_stats ADD COLUMN match_date TEXT")
-        if "source_key" not in cols:
-            cur.execute("ALTER TABLE player_match_stats ADD COLUMN source_key TEXT")
-        cur.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_player_match_stats_source_key
-            ON player_match_stats(source_key)
-            WHERE source_key IS NOT NULL
-            """
-        )
-        conn.commit()
+def _normalize_db_surface(surface: str | None) -> str:
+    raw = (surface or "Hard").strip()
+    lower = raw.lower()
+    if "clay" in lower:
+        return "Clay"
+    if "grass" in lower:
+        return "Grass"
+    if "carpet" in lower:
+        return "Carpet"
+    return "Hard"
 
 
-def _parse_stat_int(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    val = raw.strip()
-    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
-        return None
-    try:
-        num = int(float(val))
-        return num if num >= 0 else None
-    except ValueError:
-        return None
+@st.cache_data(show_spinner=False)
+def _count_stats_rows(surface: str | None = None) -> int:
+    ensure_wta_import_schema(DB_PATH)
+    with get_connection(DB_PATH) as conn:
+        if surface:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM player_match_stats WHERE LOWER(surface) = LOWER(?)",
+                (surface.strip(),),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) FROM player_match_stats").fetchone()
+        return int(row[0]) if row else 0
 
 
-def import_wta_archive_dir(
-    wta_dir: Path,
-    db_path: Path = DB_PATH,
-    surfaces: set[str] | None = None,
-    players: set[str] | None = None,
-) -> dict[str, int]:
-    """
-    Importuje pliki wta_matches_*.csv z katalogu wta_dir, opcjonalnie
-    ograniczając się do wskazanych nawierzchni (np. {"Hard"}) i zawodniczek.
-    Zwraca statystyki: files, rows_seen, inserted, skipped_duplicates.
-    """
-    ensure_wta_import_schema(db_path)
-    wta_path = Path(wta_dir)
-    files = sorted(wta_path.glob("wta_matches_*.csv"))
-    summary = {
-        "files": len(files),
-        "rows_seen": 0,
-        "inserted": 0,
-        "skipped_duplicates": 0,
-    }
-    if not files:
-        return summary
-
-    allowed_surfaces = (
-        {s.strip().lower() for s in surfaces if s and s.strip()} if surfaces else None
-    )
-    allowed_players = (
-        {p.strip().lower() for p in players if p and p.strip()} if players else None
-    )
-    batch: list[tuple] = []
-
-    for csv_file in files:
-        with csv_file.open("r", encoding="utf-8", errors="replace", newline="") as f:
-            reader = csv.DictReader(f)
-            for idx, row in enumerate(reader, start=1):
-                summary["rows_seen"] += 1
-
-                tourney_date = (row.get("tourney_date") or "").strip()
-                match_num = (row.get("match_num") or str(idx)).strip()
-                surface = (row.get("surface") or "Unknown").strip() or "Unknown"
-
-                if allowed_surfaces and surface.lower() not in allowed_surfaces:
-                    continue
-
-                try:
-                    date_idx = int(tourney_date[:8]) * 10000 + int(float(match_num))
-                except ValueError:
-                    date_idx = idx
-
-                winner = (row.get("winner_name") or "").strip()
-                loser = (row.get("loser_name") or "").strip()
-
-                entries = [
-                    (winner, "W", "aces", _parse_stat_int(row.get("w_ace"))),
-                    (winner, "W", "df", _parse_stat_int(row.get("w_df"))),
-                    (loser, "L", "aces", _parse_stat_int(row.get("l_ace"))),
-                    (loser, "L", "df", _parse_stat_int(row.get("l_df"))),
-                ]
-
-                for player, side, metric, val in entries:
-                    if not player or val is None:
-                        continue
-                    if allowed_players and player.lower() not in allowed_players:
-                        continue
-                    source_key = (
-                        f"{csv_file.stem}:{tourney_date}:{match_num}:"
-                        f"{side}:{metric}:{player}"
-                    )
-                    batch.append(
-                        (
-                            player,
-                            date_idx,
-                            surface,
-                            metric,
-                            float(val),
-                            tourney_date,
-                            source_key,
-                        )
-                    )
-
-    if not batch:
-        return summary
-
-    with get_connection(db_path) as conn:
-        cur = conn.cursor()
-        before = conn.total_changes
-        cur.executemany(
-            """
-            INSERT OR IGNORE INTO player_match_stats
-                (player, match_idx, surface, metric, value, match_date, source_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            batch,
-        )
-        conn.commit()
-        inserted = conn.total_changes - before
-
-    summary["inserted"] = inserted
-    summary["skipped_duplicates"] = max(0, len(batch) - inserted)
-    return summary
-
-
-def sync_surface_stats(
+def _sync_for_match_surface(
     surface: str,
-    wta_dir: Path = Path("data/wta"),
-    db_path: Path = DB_PATH,
     player: str | None = None,
+    scope_player: bool = False,
 ) -> dict[str, int]:
-    """Przełącza import na konkretny kort i dociąga do SQLite tylko dane z tej nawierzchni."""
-    norm_surface = (surface or "Hard").strip()
-    players_filter = {player.strip()} if player and player.strip() else None
-    return import_wta_archive_dir(
-        wta_dir=wta_dir,
-        db_path=db_path,
-        surfaces={norm_surface},
-        players=players_filter,
+    norm_surface = _normalize_db_surface(surface)
+    target_player = player.strip() if (scope_player and player) else None
+    with st.spinner(f"Dociągam dane WTA tylko dla nawierzchni: {norm_surface}..."):
+        stats = sync_surface_stats(
+            surface=norm_surface,
+            wta_dir=WTA_DIR,
+            db_path=DB_PATH,
+            player=target_player,
+        )
+    _count_stats_rows.clear()
+    return stats
+
+
+def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
+    surface_raw = match.get("surface", "Hard")
+    tournament = match.get("tournament", "")
+    profile = get_court_profile(surface=surface_raw, tournament=tournament)
+
+    tier_bar = "●" * max(1, min(5, profile.speed_tier)) + "○" * (
+        5 - max(1, min(5, profile.speed_tier))
     )
 
+    with st.container(border=True):
+        top_left, top_right = st.columns([3, 1])
+        with top_left:
+            st.markdown(f"### Kort i warunki: {tournament or 'Turniej WTA'}")
+            st.caption(f"Mecz: {match['time']} | {match['p1']} vs {match['p2']}")
+        with top_right:
+            st.metric("Rekordy (kort)", db_rows_surface)
 
-def fetch_player_series(
-    player: str,
-    metric: str,
-    surface: str,
-    limit: int | None = None,
-    db_path: Path = DB_PATH,
-) -> list[float]:
-    ensure_wta_import_schema(db_path)
-    query = """
-        SELECT value
-        FROM player_match_stats
-        WHERE LOWER(player) = LOWER(?)
-          AND LOWER(metric) = LOWER(?)
-          AND LOWER(surface) = LOWER(?)
-        ORDER BY match_idx DESC, id DESC
-    """
-    params: list[object] = [player.strip(), metric.strip(), surface.strip()]
-    if limit is not None and limit > 0:
-        query += " LIMIT ?"
-        params.append(int(limit))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Nawierzchnia", profile.surface)
+        c2.metric("Szybkość", profile.speed_label, delta=tier_bar, delta_color="off")
+        c3.metric("Kozioł", profile.bounce)
 
-    with get_connection(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
-    return [float(r[0]) for r in rows]
+        st.write(profile.summary)
+        st.caption(f"Kontekst serwisowy: {profile.serving_note}")
 
 
-def insert_result_log(payload: dict, db_path: Path = DB_PATH) -> int:
-    ensure_wta_import_schema(db_path)
-    with get_connection(db_path) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO results_log (
-                match_id, player, metric, surface, line, odds,
-                n, p_hit, fair_odds, ev_pct, model_ver
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.get("match_id"),
-                payload.get("player"),
-                payload.get("metric"),
-                payload.get("surface"),
-                payload.get("line"),
-                payload.get("odds"),
-                payload.get("n"),
-                payload.get("p_hit"),
-                payload.get("fair_odds"),
-                payload.get("ev_pct"),
-                payload.get("model_ver"),
-            ),
+def _calc_metrics(
+    values: list[float],
+    line: float,
+    odds: float,
+    limit_matches: int = 0,
+) -> dict[str, float | int | str]:
+    effective_values = values[:limit_matches] if limit_matches > 0 else values
+    n = len(effective_values)
+    if n == 0:
+        return {"status": "NO_DATA", "n": 0}
+    if n < MIN_SAMPLE:
+        return {
+            "status": "SKIP_LOW_SAMPLE",
+            "n": n,
+            "avg": sum(effective_values) / n,
+        }
+
+    hits = sum(1 for v in effective_values if v > line)
+    p = hits / n
+    fair_odds = (1.0 / p) if p > 0 else math.inf
+    ev_pct = (p * odds - 1.0) * 100.0
+    avg = sum(effective_values) / n
+    return {
+        "status": "OK",
+        "n": n,
+        "hits": hits,
+        "p_pct": p * 100.0,
+        "fair_odds": fair_odds,
+        "ev_pct": ev_pct,
+        "avg": avg,
+    }
+
+
+def main() -> None:
+    st.set_page_config(page_title="Ases-Faults · Streamlit", layout="wide")
+    init_db(DB_PATH)
+    ensure_wta_import_schema(DB_PATH)
+
+    st.title("Ases-Faults (WTA)")
+    st.caption("Harmonogram na 2026-12-21 · Kalkulator linii (asy / DF)")
+
+    match_idx = st.selectbox(
+        "Wybierz mecz (automatycznie ustawia kort i baner)",
+        options=list(range(len(SCHEDULE))),
+        format_func=lambda i: (
+            f"{SCHEDULE[i]['time']} | {SCHEDULE[i]['p1']} vs {SCHEDULE[i]['p2']} "
+            f"[{SCHEDULE[i]['tournament']} ({SCHEDULE[i]['surface']})]"
+        ),
+    )
+    selected_match = SCHEDULE[match_idx]
+    match_surface_db = _normalize_db_surface(selected_match["surface"])
+    surface_rows_count = _count_stats_rows(match_surface_db)
+
+    _render_court_banner(selected_match, surface_rows_count)
+
+    with st.sidebar:
+        st.subheader("Baza WTA (per kort)")
+        st.caption(f"Wszystkie rekordy: {_count_stats_rows()}")
+        st.caption(f"Kort {match_surface_db}: {surface_rows_count}")
+
+        scope_player = st.checkbox(
+            "Zawęź import tylko do wybranej zawodniczki",
+            value=False,
         )
-        conn.commit()
-        return int(cur.lastrowid)
+
+        if st.button(f"Dociągnij tylko {match_surface_db}", use_container_width=True):
+            stats = _sync_for_match_surface(
+                surface=match_surface_db,
+                player=st.session_state.get("calc_player"),
+                scope_player=scope_player,
+            )
+            st.success(
+                f"{match_surface_db} | Pliki: {stats['files']} | "
+                f"Dodano: {stats['inserted']} | Duplikaty: {stats['skipped_duplicates']}"
+            )
+
+        if st.button("Importuj wszystkie korty (2020–2026)", use_container_width=True):
+            with st.spinner("Importuję wszystkie nawierzchnie..."):
+                stats = import_wta_archive_dir(WTA_DIR, DB_PATH)
+            _count_stats_rows.clear()
+            st.success(
+                f"Pliki: {stats['files']} | Dodano: {stats['inserted']} | "
+                f"Duplikaty: {stats['skipped_duplicates']}"
+            )
+
+    st.subheader("Kalkulator linii")
+    surface_options = ["Hard", "Clay", "Grass", "Carpet"]
+    default_surface_idx = (
+        surface_options.index(match_surface_db)
+        if match_surface_db in surface_options
+        else 0
+    )
+
+    with st.form("line_calculator"):
+        player = st.text_input(
+            "Zawodniczka",
+            value=selected_match["p1"],
+            key="calc_player",
+        )
+        metric = st.selectbox("Metryka", options=["aces", "df"])
+        surface = st.selectbox(
+            "Nawierzchnia",
+            options=surface_options,
+            index=default_surface_idx,
+        )
+        auto_fetch_surface = st.checkbox(
+            f"Przy liczeniu automatycznie dociągnij brakujące dane dla {surface}",
+            value=True,
+        )
+        limit_matches = st.number_input(
+            "Limit ostatnich meczów (0 = wszystkie)",
+            min_value=0,
+            max_value=200,
+            value=20,
+            step=5,
+        )
+        line = st.number_input("Linia", min_value=0.0, value=6.5, step=0.5, format="%.2f")
+        odds = st.number_input(
+            "Kurs bukmachera",
+            min_value=1.01,
+            value=1.90,
+            step=0.05,
+            format="%.2f",
+        )
+        submitted = st.form_submit_button("Policz")
+
+    if submitted:
+        norm_surface = _normalize_db_surface(surface)
+        if auto_fetch_surface and _count_stats_rows(norm_surface) == 0:
+            _sync_for_match_surface(surface=norm_surface, player=player, scope_player=False)
+
+        limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
+        series = fetch_player_series(
+            player=player.strip(),
+            metric=metric,
+            surface=norm_surface,
+            limit=limit_arg,
+            db_path=DB_PATH,
+        )
+        res = _calc_metrics(
+            series,
+            line=float(line),
+            odds=float(odds),
+            limit_matches=int(limit_matches),
+        )
+
+        if res["status"] == "NO_DATA":
+            st.warning("NO_DATA — brak danych w bazie dla tej kombinacji.")
+        elif res["status"] == "SKIP_LOW_SAMPLE":
+            st.info(
+                f"SKIP_LOW_SAMPLE — próba n={res['n']} < {MIN_SAMPLE} "
+                f"(śr. {res['avg']:.2f}). FOMO: pomijamy typ."
+            )
+        else:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Próba (n)", res["n"])
+            m2.metric("Trafienia (p%)", f"{res['p_pct']:.1f}%")
+            fair_txt = (
+                "∞" if math.isinf(res["fair_odds"]) else f"{res['fair_odds']:.2f}"
+            )
+            m3.metric("Fair Odds", fair_txt)
+            m4.metric("EV%", f"{res['ev_pct']:+.2f}%")
+
+            if st.button("Zapisz do results_log"):
+                insert_result_log(
+                    payload={
+                        "match_id": f"2026-12-21-{match_idx}",
+                        "player": player.strip(),
+                        "metric": metric,
+                        "surface": norm_surface,
+                        "line": float(line),
+                        "odds": float(odds),
+                        "n": int(res["n"]),
+                        "p_hit": float(res["p_pct"]) / 100.0,
+                        "fair_odds": (
+                            None
+                            if math.isinf(res["fair_odds"])
+                            else float(res["fair_odds"])
+                        ),
+                        "ev_pct": float(res["ev_pct"]),
+                        "model_ver": "wta-court-banner-v1",
+                    },
+                    db_path=DB_PATH,
+                )
+                st.success("Zapisano wpis do results_log.")
+
+
+if __name__ == "__main__":
+    main()
