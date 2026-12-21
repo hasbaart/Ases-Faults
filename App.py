@@ -5,7 +5,24 @@ from pathlib import Path
 
 MATCHES_PATH = Path("data/sample_matches.csv")
 STATS_PATH = Path("data/player_stats.csv")
+LOG_PATH = Path("data/results_log.csv")
 MIN_SAMPLE = 10  # Minimalna liczba meczów, żeby brać EV na poważnie (filtr FOMO)
+
+LOG_FIELDS = [
+    "date",
+    "player",
+    "metric",
+    "surface",
+    "line",
+    "odds",
+    "p_pct",
+    "fair_odds",
+    "ev_pct",
+    "n_sample",
+    "actual_value",
+    "hit",
+    "pnl_units",
+]
 
 
 def load_matches(csv_path: Path, target_date: str | None = None) -> list[dict]:
@@ -100,6 +117,16 @@ def analyze_line(
     }
 
 
+def append_log_entry(log_path: Path, row: dict) -> None:
+    """Dopisuje pojedynczy wpis paper tradingu do CSV."""
+    file_exists = log_path.exists() and log_path.stat().st_size > 0
+    with log_path.open(mode="a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+
+
 def print_schedule(matches: list[dict], title_date: str) -> None:
     print(f"Harmonogram na {title_date}")
     if not matches:
@@ -143,6 +170,28 @@ def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None
             f"p%={res['p_pct']}% | Fair={res['fair_odds']} | "
             f"Kurs={res['odds']} | EV={res['ev_pct']}% | Decyzja: {res['status']}"
         )
+
+        save = input("Zapisać do results_log.csv? (t/N): ").strip().lower()
+        if save == "t":
+            append_log_entry(
+                LOG_PATH,
+                {
+                    "date": date.today().isoformat(),
+                    "player": player,
+                    "metric": metric,
+                    "surface": surface,
+                    "line": line,
+                    "odds": odds,
+                    "p_pct": res["p_pct"],
+                    "fair_odds": res["fair_odds"],
+                    "ev_pct": res["ev_pct"],
+                    "n_sample": res["n"],
+                    "actual_value": "",
+                    "hit": "",
+                    "pnl_units": "",
+                },
+            )
+            print("  Zapisano do data/results_log.csv.")
 
 
 if __name__ == "__main__":
