@@ -276,6 +276,8 @@ def insert_result_log(payload: dict, db_path: Path = DB_PATH) -> int:
         )
         conn.commit()
         return int(cur.lastrowid)
+
+
 def fetch_player_yearly_summary(
     player: str,
     surface: str,
