@@ -1,0 +1,45 @@
+name: Sync Daily Draw
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * *" # codziennie o 08:00 CET
+
+permissions:
+  contents: write
+
+jobs:
+  sync-draw:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Fetch today's WTA matches
+        run: python fetch_daily_draw.py
+
+      - name: Commit daily_matches.csv if changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ ! -f data/daily_matches.csv ]; then
+            echo "Brak pliku data/daily_matches.csv - pomijam commit."
+            exit 0
+          fi
+          git add data/daily_matches.csv
+          if git diff --cached --quiet; then
+            echo "Brak zmian w daily_matches.csv - pomijam commit."
+            exit 0
+          fi
+          git commit -m "chore: update daily_matches.csv"
+          git push
