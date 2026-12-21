@@ -5,6 +5,7 @@ from pathlib import Path
 
 MATCHES_PATH = Path("data/sample_matches.csv")
 STATS_PATH = Path("data/player_stats.csv")
+MIN_SAMPLE = 10  # Minimalna liczba meczów, żeby brać EV na poważnie (filtr FOMO)
 
 
 def load_matches(csv_path: Path, target_date: str | None = None) -> list[dict]:
@@ -31,7 +32,11 @@ def load_player_stats(csv_path: Path) -> dict[tuple[str, str, str], list[float]]
         for row in csv.DictReader(f):
             raw_values = [x.strip() for x in row["values"].split(";") if x.strip()]
             values = [float(x) for x in raw_values]
-            key = (row["player"].strip(), row["metric"].strip().lower(), row["surface"].strip().lower())
+            key = (
+                row["player"].strip(),
+                row["metric"].strip().lower(),
+                row["surface"].strip().lower(),
+            )
             stats[key] = values
     return stats
 
@@ -63,16 +68,30 @@ def analyze_line(
     surface: str,
     line: float,
     odds: float,
+    min_sample: int = MIN_SAMPLE,
 ) -> dict:
     key = (player.strip(), metric.strip().lower(), surface.strip().lower())
     values = stats.get(key, [])
-    avg = sum(values) / len(values) if values else 0.0
+    n = len(values)
+
+    if n == 0:
+        return {"status": "NO_DATA", "n": 0}
+
+    avg = sum(values) / n
     prob = calc_over_probability(values, line)
     fair_odds = calc_fair_odds(prob)
     ev = calc_ev(prob, odds)
 
+    if n < min_sample:
+        status = "SKIP_LOW_SAMPLE"
+    elif ev > 0:
+        status = "VALUE"
+    else:
+        status = "SKIP_NO_EV"
+
     return {
-        "n": len(values),
+        "status": status,
+        "n": n,
         "avg": round(avg, 2),
         "p_pct": round(prob * 100, 1),
         "fair_odds": round(fair_odds, 2) if fair_odds else None,
@@ -97,19 +116,39 @@ def print_schedule(matches: list[dict], title_date: str) -> None:
             print(f"  - {m['time']} | {m['player_a']} vs {m['player_b']}")
 
 
+def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None:
+    print("\n--- Kalkulator linii (Enter = wyjście) ---")
+    while True:
+        player = input("\nZawodniczka (np. Player A): ").strip()
+        if not player:
+            break
+
+        metric = input("Metryka (aces / df): ").strip().lower()
+        surface = input("Nawierzchnia (Hard / Clay / Grass): ").strip()
+
+        try:
+            line = float(input("Linia (np. 6.5): ").strip().replace(",", "."))
+            odds = float(input("Kurs bukmachera (np. 1.90): ").strip().replace(",", "."))
+        except ValueError:
+            print("  Błąd: linia i kurs muszą być liczbami.")
+            continue
+
+        res = analyze_line(stats, player, metric, surface, line, odds)
+        if res["status"] == "NO_DATA":
+            print("  Brak danych dla tej kombinacji (SKIP).")
+            continue
+
+        print(
+            f"  Próba n={res['n']} | Średnia={res['avg']} | "
+            f"p%={res['p_pct']}% | Fair={res['fair_odds']} | "
+            f"Kurs={res['odds']} | EV={res['ev_pct']}% | Decyzja: {res['status']}"
+        )
+
+
 if __name__ == "__main__":
     today_str = date.today().isoformat()
     matches_today = load_matches(MATCHES_PATH, target_date=today_str)
     print_schedule(matches_today, today_str)
 
     player_stats = load_player_stats(STATS_PATH)
-    print("\n--- Test kalkulatora (Etap 3) ---")
-    sample_calc = analyze_line(
-        stats=player_stats,
-        player="Player A",
-        metric="aces",
-        surface="Hard",
-        line=6.5,
-        odds=1.90,
-    )
-    print(sample_calc)
+    run_interactive_calc(player_stats)
