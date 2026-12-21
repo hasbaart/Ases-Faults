@@ -9,6 +9,8 @@ from court_profiles import get_court_profile
 from db import (
     DB_PATH,
     ensure_wta_import_schema,
+    fetch_head_to_head,
+    fetch_head_to_head_series,
     fetch_player_series,
     fetch_player_yearly_summary,
     get_connection,
@@ -118,23 +120,50 @@ def _render_match_comparison(match: dict[str, str], surface_db: str) -> None:
     p1 = match["p1"].strip()
     p2 = match["p2"].strip()
 
-    def _stats_for(player: str) -> dict[str, object]:
+    def _stats_for(player: str, opp: str) -> dict[str, object]:
         aces = fetch_player_series(player, "aces", surface_db, limit=None, db_path=DB_PATH)
         dfs = fetch_player_series(player, "df", surface_db, limit=None, db_path=DB_PATH)
+        h2h_aces = fetch_head_to_head_series(player, opp, "aces", surface=None, db_path=DB_PATH)
+        h2h_df = fetch_head_to_head_series(player, opp, "df", surface=None, db_path=DB_PATH)
         yearly = fetch_player_yearly_summary(player, surface_db, db_path=DB_PATH)
         return {
             "aces_n": len(aces),
             "aces_avg": (sum(aces) / len(aces)) if aces else 0.0,
             "df_n": len(dfs),
             "df_avg": (sum(dfs) / len(dfs)) if dfs else 0.0,
+            "h2h_aces_n": len(h2h_aces),
+            "h2h_aces_avg": (sum(h2h_aces) / len(h2h_aces)) if h2h_aces else None,
+            "h2h_df_n": len(h2h_df),
+            "h2h_df_avg": (sum(h2h_df) / len(h2h_df)) if h2h_df else None,
             "yearly": yearly,
         }
 
-    s1 = _stats_for(p1)
-    s2 = _stats_for(p2)
+    s1 = _stats_for(p1, p2)
+    s2 = _stats_for(p2, p1)
+    h2h = fetch_head_to_head(p1, p2, surface=surface_db, db_path=DB_PATH)
 
     with st.container(border=True):
         st.markdown(f"#### Porównanie na nawierzchni: **{surface_db}**")
+
+        h1, h2, h3 = st.columns(3)
+        h1.metric("H2H ogółem (mecze)", h2h["total_matches"])
+        h2.metric(f"H2H {surface_db} (mecze)", h2h["surface_matches"])
+        h3.metric(
+            "Bilans wygranych",
+            f"{h2h['wins_a']} : {h2h['wins_b']}",
+            f"{surface_db}: {h2h['surface_wins_a']}:{h2h['surface_wins_b']}",
+            delta_color="off",
+        )
+
+        if h2h["matches"]:
+            with st.expander(f"Historia H2H ({len(h2h['matches'])})", expanded=False):
+                for m in h2h["matches"][:20]:
+                    st.write(
+                        f"• {m['date']} · {m['tourney']} ({m['surface']}) — "
+                        f"wygrała: **{m['winner']}**"
+                    )
+
+        st.divider()
 
         if s1["aces_n"] == 0 and s2["aces_n"] == 0 and s1["df_n"] == 0 and s2["df_n"] == 0:
             st.caption(
@@ -160,6 +189,17 @@ def _render_match_comparison(match: dict[str, str], surface_db: str) -> None:
                     f"n={st_data['df_n']}",
                     delta_color="off",
                 )
+                a_h2h = (
+                    f"{st_data['h2h_aces_avg']:.2f} (n={st_data['h2h_aces_n']})"
+                    if st_data["h2h_aces_avg"] is not None
+                    else "—"
+                )
+                d_h2h = (
+                    f"{st_data['h2h_df_avg']:.2f} (n={st_data['h2h_df_n']})"
+                    if st_data["h2h_df_avg"] is not None
+                    else "—"
+                )
+                st.caption(f"H2H średnie: Asy {a_h2h} · DF {d_h2h}")
 
         all_years = sorted(
             {y["year"] for y in s1["yearly"]} | {y["year"] for y in s2["yearly"]},
@@ -217,36 +257,161 @@ def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
         st.caption(f"Kontekst serwisowy: {profile.serving_note}")
 
 
-def _calc_metrics(
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    return s[mid] if n % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
+
+
+def _h2h_consistency_factor(
     values: list[float],
+    line: float,
+) -> tuple[float, str, int, str]:
+    """
+    Zwraca (mnożnik_wagi, etykieta_tendencji, streak, kierunek_serii) dla serii H2H
+    (zakładając kolejność od najnowszych):
+    - 1 wyskok nie podbija wagi na max,
+    - kolejny mecz w tym samym kierunku (seria/streak) podbija wagę i znosi karę za dawny pik.
+    """
+    n = len(values)
+    if n == 0:
+        return 0.0, "brak H2H", 0, "—"
+    if n == 1:
+        direction = "OVER" if values[0] > line else "UNDER"
+        return 0.45, "1 mecz (brak trendu)", 1, direction
+
+    hits = [v > line for v in values]
+    hit_rate = sum(1 for h in hits if h) / n
+    directional_strength = abs(hit_rate - 0.5) * 2.0  # 0.0 = chaos, 1.0 = pełna zgodność
+
+    last_dir = hits[0]
+    streak = 0
+    for h in hits:
+        if h == last_dir:
+            streak += 1
+        else:
+            break
+    direction = "OVER" if last_dir else "UNDER"
+
+    streak_bonus = min(0.35, max(0, streak - 1) * 0.12)
+
+    recent_cluster = values[: min(3, n)]
+    cluster_spread = max(recent_cluster) - min(recent_cluster)
+    med = _median(values)
+    mad = sum(abs(v - med) for v in values) / n
+
+    if streak >= 2 and cluster_spread <= max(2.0, line * 0.4):
+        dispersion_penalty = min(0.15, mad / max(line, 1.0) * 0.12)
+    else:
+        dispersion_penalty = min(0.45, mad / max(line, 1.0) * 0.35)
+
+    factor = 0.50 + 0.55 * directional_strength + streak_bonus - dispersion_penalty
+    factor = max(0.35, min(1.35, factor))
+
+    if streak >= 3 and directional_strength >= 0.6:
+        label = f"potwierdzona seria ({streak}x {direction})"
+    elif streak >= 2 and dispersion_penalty <= 0.20:
+        label = f"powtarzalny trend ({streak}x {direction})"
+    elif directional_strength >= 0.6:
+        label = "umiarkowana tendencja"
+    else:
+        label = "szum / rozjazd"
+
+    return factor, label, streak, direction
+
+
+def _calc_blended_metrics(
+    recent_values: list[float],
+    h2h_values: list[float],
     line: float,
     odds: float,
     limit_matches: int = 0,
-) -> dict[str, float | int | str]:
-    effective_values = values[:limit_matches] if limit_matches > 0 else values
-    n = len(effective_values)
-    if n == 0:
-        return {"status": "NO_DATA", "n": 0}
-    if n < MIN_SAMPLE:
+    h2h_base_weight: float = 0.70,
+) -> dict[str, float | int | str | bool | None]:
+    effective_recent = recent_values[:limit_matches] if limit_matches > 0 else recent_values
+    n_recent = len(effective_recent)
+    n_h2h = len(h2h_values)
+
+    if n_recent == 0 and n_h2h == 0:
+        return {"status": "NO_DATA", "n_recent": 0, "n_h2h": 0}
+    if n_recent < MIN_SAMPLE and n_h2h == 0:
         return {
             "status": "SKIP_LOW_SAMPLE",
-            "n": n,
-            "avg": sum(effective_values) / n,
+            "n_recent": n_recent,
+            "n_h2h": 0,
+            "avg": sum(effective_recent) / n_recent,
         }
 
-    hits = sum(1 for v in effective_values if v > line)
-    p = hits / n
-    fair_odds = (1.0 / p) if p > 0 else math.inf
-    ev_pct = (p * odds - 1.0) * 100.0
-    avg = sum(effective_values) / n
+    p_recent = (
+        sum(1 for v in effective_recent if v > line) / n_recent
+        if n_recent > 0
+        else None
+    )
+    p_h2h = (
+        sum(1 for v in h2h_values if v > line) / n_h2h
+        if n_h2h > 0
+        else None
+    )
+
+    trend_label = "brak H2H"
+    trend_factor = 0.0
+    streak = 0
+    direction = "—"
+
+    if p_recent is None:
+        w_h2h = 1.0
+        p_blend = p_h2h or 0.0
+    elif p_h2h is None:
+        w_h2h = 0.0
+        p_blend = p_recent
+    else:
+        if n_h2h >= 5:
+            sample_scale = 1.0
+        elif n_h2h >= 3:
+            sample_scale = 0.85
+        elif n_h2h == 2:
+            sample_scale = 0.65
+        else:
+            sample_scale = 0.45
+
+        trend_factor, trend_label, streak, direction = _h2h_consistency_factor(
+            h2h_values, line
+        )
+        w_h2h = max(0.0, min(0.90, h2h_base_weight * sample_scale * trend_factor))
+        p_blend = (1.0 - w_h2h) * p_recent + w_h2h * p_h2h
+
+    fair_odds = (1.0 / p_blend) if p_blend > 0 else math.inf
+    ev_pct = (p_blend * odds - 1.0) * 100.0
+
+    avg_recent = (sum(effective_recent) / n_recent) if n_recent else 0.0
+    med_h2h = _median(h2h_values) if n_h2h else 0.0
+    avg_blend = (1.0 - w_h2h) * avg_recent + w_h2h * med_h2h if n_h2h else avg_recent
+
+    regime_gap = (
+        abs((p_h2h - p_recent) * 100.0)
+        if (p_h2h is not None and p_recent is not None)
+        else 0.0
+    )
+
     return {
         "status": "OK",
-        "n": n,
-        "hits": hits,
-        "p_pct": p * 100.0,
+        "n_recent": n_recent,
+        "n_h2h": n_h2h,
+        "w_h2h_pct": w_h2h * 100.0,
+        "trend_label": trend_label,
+        "trend_factor": trend_factor,
+        "streak": streak,
+        "direction": direction,
+        "p_recent_pct": (p_recent or 0.0) * 100.0,
+        "p_h2h_pct": (p_h2h or 0.0) * 100.0 if p_h2h is not None else None,
+        "p_pct": p_blend * 100.0,
         "fair_odds": fair_odds,
         "ev_pct": ev_pct,
-        "avg": avg,
+        "avg": avg_blend,
+        "med_h2h": med_h2h if n_h2h else None,
+        "regime_mismatch": regime_gap >= 25.0 and trend_factor >= 0.85,
+        "regime_gap": regime_gap,
     }
 
 
@@ -298,6 +463,15 @@ def main() -> None:
     else:
         active_player = selected_player_choice
 
+    p1_name = selected_match.get("p1", "").strip()
+    p2_name = selected_match.get("p2", "").strip()
+    if active_player.strip().lower() == p1_name.lower():
+        default_opponent = p2_name
+    elif active_player.strip().lower() == p2_name.lower():
+        default_opponent = p1_name
+    else:
+        default_opponent = ""
+
     with st.sidebar:
         st.subheader("Baza WTA (per kort)")
         st.caption(f"Wszystkie rekordy: {_count_stats_rows()}")
@@ -346,6 +520,10 @@ def main() -> None:
 
     with st.form("line_calculator"):
         st.caption(f"Wybrana zawodniczka: **{active_player or '—'}**")
+        opponent_input = st.text_input(
+            "Rywalka (do kontekstu H2H w Fair Odds / EV)",
+            value=default_opponent,
+        )
         metric = st.selectbox("Metryka", options=["aces", "df"])
         surface = st.selectbox(
             "Nawierzchnia",
@@ -361,6 +539,13 @@ def main() -> None:
             min_value=0,
             max_value=200,
             value=20,
+            step=5,
+        )
+        h2h_base_weight_pct = st.slider(
+            "Baza wagi H2H w Fair Odds / EV (%)",
+            min_value=0,
+            max_value=90,
+            value=70,
             step=5,
         )
         line = st.number_input("Linia", min_value=0.0, value=6.5, step=0.5, format="%.2f")
@@ -388,36 +573,78 @@ def main() -> None:
             )
 
         limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
-        series = fetch_player_series(
+        recent_series = fetch_player_series(
             player=player_clean,
             metric=metric,
             surface=norm_surface,
             limit=limit_arg,
             db_path=DB_PATH,
         )
-        res = _calc_metrics(
-            series,
+        opp_clean = (opponent_input or "").strip()
+        h2h_series = (
+            fetch_head_to_head_series(
+                player=player_clean,
+                opponent=opp_clean,
+                metric=metric,
+                surface=None,
+                db_path=DB_PATH,
+            )
+            if opp_clean
+            else []
+        )
+
+        res = _calc_blended_metrics(
+            recent_values=recent_series,
+            h2h_values=h2h_series,
             line=float(line),
             odds=float(odds),
             limit_matches=int(limit_matches),
+            h2h_base_weight=float(h2h_base_weight_pct) / 100.0,
         )
 
         if res["status"] == "NO_DATA":
             st.warning("NO_DATA — brak danych w bazie dla tej kombinacji.")
         elif res["status"] == "SKIP_LOW_SAMPLE":
             st.info(
-                f"SKIP_LOW_SAMPLE — próba n={res['n']} < {MIN_SAMPLE} "
+                f"SKIP_LOW_SAMPLE — próba n={res['n_recent']} < {MIN_SAMPLE} "
                 f"(śr. {res['avg']:.2f}). FOMO: pomijamy typ."
             )
         else:
+            if res["regime_mismatch"]:
+                st.warning(
+                    f"Efekt matchup / return: H2H mocno odstaje od ogólnej próby "
+                    f"({res['regime_gap']:.1f} pp) przy potwierdzonej tendencji."
+                )
+
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Próba (n)", res["n"])
-            m2.metric("Trafienia (p%)", f"{res['p_pct']:.1f}%")
+            m1.metric("Próba (ostatnie / H2H)", f"{res['n_recent']} / {res['n_h2h']}")
+            m2.metric(
+                "Trafienia blend (p%)",
+                f"{res['p_pct']:.1f}%",
+                f"poprz: {res['p_recent_pct']:.1f}%",
+                delta_color="off",
+            )
             fair_txt = (
                 "∞" if math.isinf(res["fair_odds"]) else f"{res['fair_odds']:.2f}"
             )
-            m3.metric("Fair Odds", fair_txt)
-            m4.metric("EV%", f"{res['ev_pct']:+.2f}%")
+            m3.metric("Fair Odds (blend)", fair_txt)
+            m4.metric("EV% (blend)", f"{res['ev_pct']:+.2f}%")
+
+            h2h_p_txt = (
+                f"{res['p_h2h_pct']:.1f}%"
+                if res["p_h2h_pct"] is not None
+                else "brak"
+            )
+            med_txt = (
+                f"{res['med_h2h']:.1f}"
+                if res["med_h2h"] is not None
+                else "—"
+            )
+            st.caption(
+                f"Waga H2H: {res['w_h2h_pct']:.0f}% · Trafienia H2H: {h2h_p_txt} · "
+                f"Tendencja H2H: {res['trend_label']} (x{res['trend_factor']:.2f}) · "
+                f"Mediana H2H: {med_txt} · Śr. blend: {res['avg']:.2f}"
+            )
 
             if st.button("Zapisz do results_log"):
                 insert_result_log(
@@ -428,7 +655,7 @@ def main() -> None:
                         "surface": norm_surface,
                         "line": float(line),
                         "odds": float(odds),
-                        "n": int(res["n"]),
+                        "n": int(res["n_recent"]),
                         "p_hit": float(res["p_pct"]) / 100.0,
                         "fair_odds": (
                             None
@@ -436,7 +663,7 @@ def main() -> None:
                             else float(res["fair_odds"])
                         ),
                         "ev_pct": float(res["ev_pct"]),
-                        "model_ver": "wta-court-banner-v1",
+                        "model_ver": f"wta-h2h-trend-w{int(res['w_h2h_pct'])}",
                     },
                     db_path=DB_PATH,
                 )
