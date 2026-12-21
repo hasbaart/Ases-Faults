@@ -276,3 +276,40 @@ def insert_result_log(payload: dict, db_path: Path = DB_PATH) -> int:
         )
         conn.commit()
         return int(cur.lastrowid)
+def fetch_player_yearly_summary(
+    player: str,
+    surface: str,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, object]]:
+    """Zwraca średnie asów i DF w rozbiciu na lata dla wybranej nawierzchni."""
+    ensure_wta_import_schema(db_path)
+    query = """
+        SELECT
+            SUBSTR(COALESCE(match_date, ''), 1, 4) AS year,
+            LOWER(metric) AS metric,
+            COUNT(*) AS n,
+            AVG(value) AS avg_val
+        FROM player_match_stats
+        WHERE LOWER(player) = LOWER(?)
+          AND LOWER(surface) = LOWER(?)
+          AND LENGTH(COALESCE(match_date, '')) >= 4
+        GROUP BY year, LOWER(metric)
+        ORDER BY year DESC
+    """
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, (player.strip(), surface.strip())).fetchall()
+
+    by_year: dict[str, dict[str, object]] = {}
+    for year, metric, n, avg_val in rows:
+        entry = by_year.setdefault(
+            str(year),
+            {"year": str(year), "aces_n": 0, "aces_avg": None, "df_n": 0, "df_avg": None},
+        )
+        if metric == "aces":
+            entry["aces_n"] = int(n)
+            entry["aces_avg"] = float(avg_val)
+        elif metric == "df":
+            entry["df_n"] = int(n)
+            entry["df_avg"] = float(avg_val)
+
+    return sorted(by_year.values(), key=lambda x: str(x["year"]), reverse=True)
