@@ -1,180 +1,118 @@
 import csv
-import sqlite3
 from pathlib import Path
 
-DB_PATH = Path("data/ases_faults.db")
+
+def _parse_stat_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
+        return None
+    try:
+        num = int(float(val))
+        return num if num >= 0 else None
+    except ValueError:
+        return None
 
 
-def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db(db_path: Path = DB_PATH) -> None:
-    """Tworzy tabele i indeksy pod Ases-Faults."""
-    schema = """
-    CREATE TABLE IF NOT EXISTS matches (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        match_date TEXT NOT NULL,
-        tournament TEXT NOT NULL,
-        surface TEXT NOT NULL,
-        start_time TEXT,
-        player_a TEXT NOT NULL,
-        player_b TEXT NOT NULL,
-        UNIQUE(match_date, tournament, player_a, player_b)
-    );
-
-    CREATE TABLE IF NOT EXISTS player_match_stats (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        player TEXT NOT NULL,
-        match_date TEXT,
-        surface TEXT NOT NULL,
-        metric TEXT NOT NULL CHECK(metric IN ('aces', 'df')),
-        value REAL NOT NULL,
-        source TEXT DEFAULT 'csv',
-        UNIQUE(player, match_date, surface, metric, value, source)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_stats_lookup
-        ON player_match_stats(player, metric, surface, id);
-
-    CREATE TABLE IF NOT EXISTS results_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at TEXT NOT NULL,
-        player TEXT NOT NULL,
-        metric TEXT NOT NULL,
-        surface TEXT NOT NULL,
-        line REAL NOT NULL,
-        odds REAL NOT NULL,
-        p_pct REAL NOT NULL,
-        fair_odds REAL,
-        ev_pct REAL NOT NULL,
-        n_sample INTEGER NOT NULL,
-        actual_value REAL,
-        hit INTEGER,
-        pnl_units REAL
-    );
-    """
+def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
+    """Lekka migracja pod importy archiwum WTA bez psucia istniejącego SQLite."""
+    init_db(db_path)
     with get_connection(db_path) as conn:
-        conn.executescript(schema)
-
-
-def import_matches_csv(csv_path: Path, db_path: Path = DB_PATH) -> int:
-    if not csv_path.exists():
-        return 0
-    inserted = 0
-    with csv_path.open("r", encoding="utf-8", newline="") as f, get_connection(db_path) as conn:
-        for row in csv.DictReader(f):
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO matches
-                    (match_date, tournament, surface, start_time, player_a, player_b)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    row["date"].strip(),
-                    row["tournament"].strip(),
-                    row["surface"].strip(),
-                    row.get("time", "").strip(),
-                    row["player_a"].strip(),
-                    row["player_b"].strip(),
-                ),
-            )
-            inserted += cur.rowcount
-    return inserted
-
-
-def import_stats_csv(csv_path: Path, db_path: Path = DB_PATH) -> int:
-    """Rozbija kolumnę values (np. '6;8;5;9') na osobne rekordy w player_match_stats."""
-    if not csv_path.exists():
-        return 0
-    inserted = 0
-    with csv_path.open("r", encoding="utf-8", newline="") as f, get_connection(db_path) as conn:
-        for row in csv.DictReader(f):
-            player = row["player"].strip()
-            metric = row["metric"].strip().lower()
-            surface = row["surface"].strip().lower()
-            raw_vals = [x.strip() for x in row["values"].split(";") if x.strip()]
-            for idx, val in enumerate(raw_vals, start=1):
-                # Sztuczny znacznik kolejności w match_date tylko dla sample_csv,
-                # żeby zachować kolejność i chronić przed duplikatami przy ponownym seedzie.
-                pseudo_date = f"sample-{idx:04d}"
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO player_match_stats
-                        (player, match_date, surface, metric, value, source)
-                    VALUES (?, ?, ?, ?, ?, 'sample_csv')
-                    """,
-                    (player, pseudo_date, surface, metric, float(val)),
-                )
-                inserted += cur.rowcount
-    return inserted
-
-
-def fetch_matches_by_date(target_date: str, db_path: Path = DB_PATH) -> list[dict]:
-    sql = """
-        SELECT match_date AS date, tournament, surface, start_time AS time, player_a, player_b
-        FROM matches
-        WHERE match_date = ?
-        ORDER BY start_time, id
-    """
-    with get_connection(db_path) as conn:
-        rows = conn.execute(sql, [target_date]).fetchall()
-    return [dict(r) for r in rows]
-
-
-def fetch_player_series(
-    player: str,
-    metric: str,
-    surface: str,
-    limit: int | None = None,
-    db_path: Path = DB_PATH,
-) -> list[float]:
-    """Zwraca ostatnie N wartości w kolejności od najstarszego do najnowszego."""
-    sql = """
-        SELECT value
-        FROM player_match_stats
-        WHERE lower(player) = lower(?)
-          AND lower(metric) = lower(?)
-          AND lower(surface) = lower(?)
-        ORDER BY match_date DESC, id DESC
-    """
-    params: list = [player.strip(), metric.strip(), surface.strip()]
-    if limit is not None:
-        sql += " LIMIT ?"
-        params.append(limit)
-
-    with get_connection(db_path) as conn:
-        rows = conn.execute(sql, params).fetchall()
-    values = [float(r["value"]) for r in rows]
-    values.reverse()
-    return values
-
-
-def insert_log_entry(row: dict, db_path: Path = DB_PATH) -> None:
-    with get_connection(db_path) as conn:
-        conn.execute(
+        cur = conn.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(player_match_stats)").fetchall()}
+        if "match_date" not in cols:
+            cur.execute("ALTER TABLE player_match_stats ADD COLUMN match_date TEXT")
+        if "source_key" not in cols:
+            cur.execute("ALTER TABLE player_match_stats ADD COLUMN source_key TEXT")
+        cur.execute(
             """
-            INSERT INTO results_log
-                (created_at, player, metric, surface, line, odds, p_pct,
-                 fair_odds, ev_pct, n_sample, actual_value, hit, pnl_units)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row["date"],
-                row["player"],
-                row["metric"],
-                row["surface"],
-                row["line"],
-                row["odds"],
-                row["p_pct"],
-                row["fair_odds"],
-                row["ev_pct"],
-                row["n_sample"],
-                row.get("actual_value") or None,
-                row.get("hit") or None,
-                row.get("pnl_units") or None,
-            ),
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_player_match_stats_source_key
+            ON player_match_stats(source_key)
+            WHERE source_key IS NOT NULL
+            """
         )
+        conn.commit()
+
+
+def import_wta_archive_dir(
+    wta_dir: Path,
+    db_path: Path = DB_PATH,
+    surfaces: set[str] | None = None,
+) -> dict[str, int]:
+    """
+    Importuje wszystkie pliki wta_matches_*.csv z katalogu wta_dir.
+    Zwraca statystyki: files, rows_seen, inserted, skipped_duplicates.
+    """
+    ensure_wta_import_schema(db_path)
+    files = sorted(wta_dir.glob("wta_matches_*.csv"))
+    summary = {"files": len(files), "rows_seen": 0, "inserted": 0, "skipped_duplicates": 0}
+
+    if not files:
+        return summary
+
+    allowed_surfaces = {s.strip().lower() for s in surfaces} if surfaces else None
+    batch: list[tuple] = []
+
+    for csv_file in files:
+        with csv_file.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.DictReader(f)
+            for idx, row in enumerate(reader, start=1):
+                summary["rows_seen"] += 1
+
+                tourney_date = (row.get("tourney_date") or "").strip()
+                match_num = (row.get("match_num") or str(idx)).strip()
+                surface = (row.get("surface") or "Unknown").strip() or "Unknown"
+
+                if allowed_surfaces and surface.lower() not in allowed_surfaces:
+                    continue
+
+                # Porządek numeryczny po dacie (YYYYMMDD) -> match_idx
+                try:
+                    date_idx = int(tourney_date[:8]) * 10000 + int(float(match_num))
+                except ValueError:
+                    date_idx = idx
+
+                winner = (row.get("winner_name") or "").strip()
+                loser = (row.get("loser_name") or "").strip()
+
+                entries = [
+                    (winner, "W", "aces", _parse_stat_int(row.get("w_ace"))),
+                    (winner, "W", "df", _parse_stat_int(row.get("w_df"))),
+                    (loser, "L", "aces", _parse_stat_int(row.get("l_ace"))),
+                    (loser, "L", "df", _parse_stat_int(row.get("l_df"))),
+                ]
+
+                for player, side, metric, val in entries:
+                    if not player or val is None:
+                        continue
+                    source_key = f"{csv_file.stem}:{tourney_date}:{match_num}:{side}:{metric}:{player}"
+                    batch.append(
+                        (
+                            player,
+                            date_idx,
+                            surface,
+                            metric,
+                            float(val),
+                            tourney_date,
+                            source_key,
+                        )
+                    )
+
+    with get_connection(db_path) as conn:
+        cur = conn.cursor()
+        before = conn.total_changes
+        cur.executemany(
+            """
+            INSERT OR IGNORE INTO player_match_stats
+                (player, match_idx, surface, metric, value, match_date, source_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            batch,
+        )
+        conn.commit()
+        inserted = conn.total_changes - before
+
+    summary["inserted"] = inserted
+    summary["skipped_duplicates"] = max(0, len(batch) - inserted)
+    return summary
