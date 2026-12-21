@@ -1,61 +1,15 @@
-import csv
 from collections import defaultdict
 from datetime import date
-from pathlib import Path
 
-MATCHES_PATH = Path("data/sample_matches.csv")
-STATS_PATH = Path("data/player_stats.csv")
-LOG_PATH = Path("data/results_log.csv")
+from db import (
+    DB_PATH,
+    fetch_matches_by_date,
+    fetch_player_series,
+    init_db,
+    insert_log_entry,
+)
+
 MIN_SAMPLE = 10  # Minimalna liczba meczów, żeby brać EV na poważnie (filtr FOMO)
-
-LOG_FIELDS = [
-    "date",
-    "player",
-    "metric",
-    "surface",
-    "line",
-    "odds",
-    "p_pct",
-    "fair_odds",
-    "ev_pct",
-    "n_sample",
-    "actual_value",
-    "hit",
-    "pnl_units",
-]
-
-
-def load_matches(csv_path: Path, target_date: str | None = None) -> list[dict]:
-    """Wczytuje mecze z pliku CSV i opcjonalnie filtruje po dacie (YYYY-MM-DD)."""
-    if not csv_path.exists():
-        raise FileNotFoundError(f"Brak pliku z danymi: {csv_path}")
-
-    with csv_path.open(mode="r", encoding="utf-8", newline="") as f:
-        matches = list(csv.DictReader(f))
-
-    if target_date:
-        matches = [m for m in matches if m["date"] == target_date]
-
-    return matches
-
-
-def load_player_stats(csv_path: Path) -> dict[tuple[str, str, str], list[float]]:
-    """Zwraca słownik {(player, metric, surface): [wartości z meczów]}."""
-    if not csv_path.exists():
-        return {}
-
-    stats: dict[tuple[str, str, str], list[float]] = {}
-    with csv_path.open(mode="r", encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
-            raw_values = [x.strip() for x in row["values"].split(";") if x.strip()]
-            values = [float(x) for x in raw_values]
-            key = (
-                row["player"].strip(),
-                row["metric"].strip().lower(),
-                row["surface"].strip().lower(),
-            )
-            stats[key] = values
-    return stats
 
 
 def calc_over_probability(values: list[float], line: float) -> float:
@@ -79,16 +33,21 @@ def calc_ev(prob: float, odds: float) -> float:
 
 
 def analyze_line(
-    stats: dict[tuple[str, str, str], list[float]],
     player: str,
     metric: str,
     surface: str,
     line: float,
     odds: float,
+    limit: int | None = None,
     min_sample: int = MIN_SAMPLE,
 ) -> dict:
-    key = (player.strip(), metric.strip().lower(), surface.strip().lower())
-    values = stats.get(key, [])
+    values = fetch_player_series(
+        player=player,
+        metric=metric,
+        surface=surface,
+        limit=limit,
+        db_path=DB_PATH,
+    )
     n = len(values)
 
     if n == 0:
@@ -117,16 +76,6 @@ def analyze_line(
     }
 
 
-def append_log_entry(log_path: Path, row: dict) -> None:
-    """Dopisuje pojedynczy wpis paper tradingu do CSV."""
-    file_exists = log_path.exists() and log_path.stat().st_size > 0
-    with log_path.open(mode="a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=LOG_FIELDS)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
-
-
 def print_schedule(matches: list[dict], title_date: str) -> None:
     print(f"Harmonogram na {title_date}")
     if not matches:
@@ -143,7 +92,7 @@ def print_schedule(matches: list[dict], title_date: str) -> None:
             print(f"  - {m['time']} | {m['player_a']} vs {m['player_b']}")
 
 
-def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None:
+def run_interactive_calc() -> None:
     print("\n--- Kalkulator linii (Enter = wyjście) ---")
     while True:
         player = input("\nZawodniczka (np. Player A): ").strip()
@@ -160,7 +109,7 @@ def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None
             print("  Błąd: linia i kurs muszą być liczbami.")
             continue
 
-        res = analyze_line(stats, player, metric, surface, line, odds)
+        res = analyze_line(player, metric, surface, line, odds)
         if res["status"] == "NO_DATA":
             print("  Brak danych dla tej kombinacji (SKIP).")
             continue
@@ -171,10 +120,9 @@ def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None
             f"Kurs={res['odds']} | EV={res['ev_pct']}% | Decyzja: {res['status']}"
         )
 
-        save = input("Zapisać do results_log.csv? (t/N): ").strip().lower()
+        save = input("Zapisać do bazy results_log? (t/N): ").strip().lower()
         if save == "t":
-            append_log_entry(
-                LOG_PATH,
+            insert_log_entry(
                 {
                     "date": date.today().isoformat(),
                     "player": player,
@@ -186,18 +134,18 @@ def run_interactive_calc(stats: dict[tuple[str, str, str], list[float]]) -> None
                     "fair_odds": res["fair_odds"],
                     "ev_pct": res["ev_pct"],
                     "n_sample": res["n"],
-                    "actual_value": "",
-                    "hit": "",
-                    "pnl_units": "",
+                    "actual_value": None,
+                    "hit": None,
+                    "pnl_units": None,
                 },
+                db_path=DB_PATH,
             )
-            print("  Zapisano do data/results_log.csv.")
+            print("  Zapisano do SQLite (results_log).")
 
 
 if __name__ == "__main__":
+    init_db(DB_PATH)
     today_str = date.today().isoformat()
-    matches_today = load_matches(MATCHES_PATH, target_date=today_str)
+    matches_today = fetch_matches_by_date(today_str, db_path=DB_PATH)
     print_schedule(matches_today, today_str)
-
-    player_stats = load_player_stats(STATS_PATH)
-    run_interactive_calc(player_stats)
+    run_interactive_calc()
