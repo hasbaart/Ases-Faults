@@ -1,0 +1,49 @@
+name: Sync WTA CSVs
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Roczniki WTA oddzielone spacją (np. 2024 2025 2026)"
+        required: true
+        default: "2024 2025 2026"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-wta:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download selected WTA CSV files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/wta
+          BASE_URL="https://raw.githubusercontent.com/Aneeshers/tennis-sackmann-archive/main/wta"
+
+          for year in ${{ inputs.years }}; do
+            file="wta_matches_${year}.csv"
+            echo "Pobieranie ${file}..."
+            curl -fsSL "${BASE_URL}/${file}" -o "data/wta/${file}"
+            head -n 1 "data/wta/${file}"
+          done
+
+      - name: Commit changes if any
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/wta
+          if git diff --cached --quiet; then
+            echo "Brak zmian w data/wta — pomijam commit."
+            exit 0
+          fi
+
+          git commit -m "chore: sync WTA CSVs (${{ inputs.years }})"
+          git push
