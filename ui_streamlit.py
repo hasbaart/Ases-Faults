@@ -1,673 +1,441 @@
 from __future__ import annotations
 
+import csv
 import math
+import sqlite3
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
 
-from court_profiles import get_court_profile
-from db import (
-    DB_PATH,
-    ensure_wta_import_schema,
-    fetch_head_to_head,
-    fetch_head_to_head_series,
-    fetch_player_series,
-    fetch_player_yearly_summary,
-    get_connection,
-    import_wta_archive_dir,
-    init_db,
-    insert_result_log,
-    sync_surface_stats,
-)
-
 ROOT_DIR = Path(__file__).resolve().parent
-WTA_DIR = ROOT_DIR / "data" / "wta"
-MIN_SAMPLE = 10
-CUSTOM_PLAYER_OPTION = "Wpisz ręcznie..."
+DATA_DIR = ROOT_DIR / "data"
+WTA_DIR = DATA_DIR / "wta"
+DB_PATH = DATA_DIR / "ases_faults.db"
+PROFILES_PATH = DATA_DIR / "tournaments_profile.csv"
+RESULTS_LOG_PATH = DATA_DIR / "results_log.csv"
 
-SCHEDULE: list[dict[str, str]] = [
-    {
-        "time": "14:00",
-        "tournament": "WTA Example Open",
-        "surface": "Hard",
-        "p1": "Iga Swiatek",
-        "p2": "Aryna Sabalenka",
-    },
-    {
-        "time": "16:30",
-        "tournament": "WTA Example Open",
-        "surface": "Hard",
-        "p1": "Elena Rybakina",
-        "p2": "Coco Gauff",
-    },
-    {
-        "time": "19:00",
-        "tournament": "Roland Garros Clay Session",
-        "surface": "Clay",
-        "p1": "Jasmine Paolini",
-        "p2": "Qinwen Zheng",
-    },
-]
+st.set_page_config(page_title="Ases-Faults WTA", layout="wide")
 
 
-def _normalize_db_surface(surface: str | None) -> str:
-    raw = (surface or "Hard").strip()
-    lower = raw.lower()
-    if "clay" in lower:
-        return "Clay"
-    if "grass" in lower:
-        return "Grass"
-    if "carpet" in lower:
-        return "Carpet"
-    return "Hard"
+# ---------------------------------------------------------------------------
+# Opcjonalne podpięcie istniejących modułów repozytorium (bez twardego crashu)
+# ---------------------------------------------------------------------------
+try:
+    import db as repo_db  # type: ignore
+except Exception:
+    repo_db = None
+
+try:
+    import court_profiles as repo_court_profiles  # type: ignore
+except Exception:
+    repo_court_profiles = None
 
 
+# ---------------------------------------------------------------------------
+# Profile turniejowe (data/tournaments_profile.csv)
+# ---------------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
-def _count_stats_rows(surface: str | None = None) -> int:
-    ensure_wta_import_schema(DB_PATH)
-    with get_connection(DB_PATH) as conn:
-        if surface:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM player_match_stats WHERE LOWER(surface) = LOWER(?)",
-                (surface.strip(),),
-            ).fetchone()
-        else:
-            row = conn.execute("SELECT COUNT(*) FROM player_match_stats").fetchone()
-        return int(row[0]) if row else 0
+def load_tournament_profiles(path: Path = PROFILES_PATH) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        return [dict(row) for row in csv.DictReader(f)]
 
 
-@st.cache_data(show_spinner=False)
-def _list_players(surface: str | None = None) -> list[str]:
-    ensure_wta_import_schema(DB_PATH)
-    with get_connection(DB_PATH) as conn:
-        if surface:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT player
-                FROM player_match_stats
-                WHERE LOWER(surface) = LOWER(?)
-                ORDER BY player
-                """,
-                (surface.strip(),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT DISTINCT player FROM player_match_stats ORDER BY player"
-            ).fetchall()
-    return [str(r[0]) for r in rows if r and r[0]]
+def find_tournament_profile(
+    profiles: list[dict[str, str]],
+    tourney_name: str,
+    year: str = "",
+) -> dict[str, str] | None:
+    target = tourney_name.strip().lower()
+    yr = year.strip()
+    if not target:
+        return None
+
+    if yr:
+        for row in profiles:
+            if (row.get("tournament") or "").strip().lower() == target and (row.get("year") or "").strip() == yr:
+                return row
+
+    matches = [r for r in profiles if (r.get("tournament") or "").strip().lower() == target]
+    if not matches:
+        return None
+    matches.sort(key=lambda r: (r.get("year") or ""), reverse=True)
+    return matches[0]
 
 
-def _sync_for_match_surface(
+def render_court_banner(
+    tourney_name: str,
     surface: str,
-    player: str | None = None,
-    scope_player: bool = False,
-) -> dict[str, int]:
-    norm_surface = _normalize_db_surface(surface)
-    target_player = player.strip() if (scope_player and player) else None
-    with st.spinner(f"Dociągam dane WTA tylko dla nawierzchni: {norm_surface}..."):
-        stats = sync_surface_stats(
-            surface=norm_surface,
-            wta_dir=WTA_DIR,
-            db_path=DB_PATH,
-            player=target_player,
-        )
-    _count_stats_rows.clear()
-    _list_players.clear()
-    return stats
+    year: str,
+    profiles: list[dict[str, str]],
+) -> None:
+    profile = find_tournament_profile(profiles, tourney_name, year)
+    st.subheader(f"{tourney_name} — {surface or 'Unknown'} ({year or '—'})")
+
+    if not profile:
+        st.caption("Brak profilu turniejowego w `data/tournaments_profile.csv` dla wybranego turnieju.")
+        return
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Mecze (baza)", profile.get("matches_n") or "—")
+    c2.metric("Śr. asów / mecz", profile.get("avg_aces_match") or "—")
+    c3.metric("Śr. DF / mecz", profile.get("avg_df_match") or "—")
+    c4.metric("Ace % ref", profile.get("ace_pct_ref") or "—")
+    c5.metric("Speed idx ref", profile.get("speed_idx_ref") or "—")
+    c6.metric("Tag kortu", profile.get("court_tag") or "—")
 
 
-def _render_match_comparison(match: dict[str, str], surface_db: str) -> None:
-    p1 = match["p1"].strip()
-    p2 = match["p2"].strip()
+# ---------------------------------------------------------------------------
+# Pomocnicze zapytania do SQLite / CSV (w tym ujednolicone H2H)
+# ---------------------------------------------------------------------------
+def _get_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
-    def _stats_for(player: str, opp: str) -> dict[str, object]:
-        aces = fetch_player_series(player, "aces", surface_db, limit=None, db_path=DB_PATH)
-        dfs = fetch_player_series(player, "df", surface_db, limit=None, db_path=DB_PATH)
-        h2h_aces = fetch_head_to_head_series(player, opp, "aces", surface=None, db_path=DB_PATH)
-        h2h_df = fetch_head_to_head_series(player, opp, "df", surface=None, db_path=DB_PATH)
-        yearly = fetch_player_yearly_summary(player, surface_db, db_path=DB_PATH)
-        return {
-            "aces_n": len(aces),
-            "aces_avg": (sum(aces) / len(aces)) if aces else 0.0,
-            "df_n": len(dfs),
-            "df_avg": (sum(dfs) / len(dfs)) if dfs else 0.0,
-            "h2h_aces_n": len(h2h_aces),
-            "h2h_aces_avg": (sum(h2h_aces) / len(h2h_aces)) if h2h_aces else None,
-            "h2h_df_n": len(h2h_df),
-            "h2h_df_avg": (sum(h2h_df) / len(h2h_df)) if h2h_df else None,
-            "yearly": yearly,
-        }
 
-    s1 = _stats_for(p1, p2)
-    s2 = _stats_for(p2, p1)
-    h2h = fetch_head_to_head(p1, p2, surface=surface_db, db_path=DB_PATH)
+def list_players_from_db(db_path: Path = DB_PATH) -> list[str]:
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "player_match_stats" not in tables:
+            return []
+        rows = conn.execute(
+            "SELECT DISTINCT player_name FROM player_match_stats WHERE player_name IS NOT NULL ORDER BY player_name"
+        ).fetchall()
+        return [r[0] for r in rows if r[0]]
+    except Exception:
+        return []
+    finally:
+        conn.close()
 
-    with st.container(border=True):
-        st.markdown(f"#### Porównanie na nawierzchni: **{surface_db}**")
 
-        h1, h2, h3 = st.columns(3)
-        h1.metric("H2H ogółem (mecze)", h2h["total_matches"])
-        h2.metric(f"H2H {surface_db} (mecze)", h2h["surface_matches"])
-        h3.metric(
-            "Bilans wygranych",
-            f"{h2h['wins_a']} : {h2h['wins_b']}",
-            f"{surface_db}: {h2h['surface_wins_a']}:{h2h['surface_wins_b']}",
-            delta_color="off",
-        )
+def fetch_player_recent_stats(
+    player_name: str,
+    metric: str = "aces",
+    surface: str | None = None,
+    limit: int = 10,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    if repo_db is not None:
+        for fn_name in ("fetch_player_recent_stats", "get_player_stats"):
+            fn = getattr(repo_db, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(player_name, metric=metric, surface=surface, limit=limit)
+                    if isinstance(res, list):
+                        return res
+                except Exception:
+                    pass
 
-        if h2h["matches"]:
-            with st.expander(f"Historia H2H ({len(h2h['matches'])})", expanded=False):
-                for m in h2h["matches"][:20]:
-                    st.write(
-                        f"• {m['date']} · {m['tourney']} ({m['surface']}) — "
-                        f"wygrała: **{m['winner']}**"
-                    )
+    if not db_path.exists() or not player_name:
+        return []
 
-        st.divider()
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "player_match_stats" not in tables:
+            return []
+        cols = _get_table_columns(conn, "player_match_stats")
+        if not {"player_name", "value"}.issubset(cols):
+            return []
 
-        if s1["aces_n"] == 0 and s2["aces_n"] == 0 and s1["df_n"] == 0 and s2["df_n"] == 0:
-            st.caption(
-                f"Brak danych w bazie dla {surface_db}. "
-                f"Użyj przycisku **Dociągnij tylko {surface_db}** w sidebarze."
+        sql = "SELECT * FROM player_match_stats WHERE player_name = ?"
+        params: list[Any] = [player_name]
+        if "metric" in cols and metric:
+            sql += " AND LOWER(metric) = LOWER(?)"
+            params.append(metric)
+        if "surface" in cols and surface and surface != "ALL":
+            sql += " AND LOWER(surface) = LOWER(?)"
+            params.append(surface)
+        order_col = "match_date" if "match_date" in cols else "rowid"
+        sql += f" ORDER BY {order_col} DESC LIMIT ?"
+        params.append(limit)
+
+        rows = conn.execute(sql, params).fetchall()
+        headers = [d[0] for d in conn.description]
+        return [dict(zip(headers, r)) for r in rows]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def fetch_head_to_head_series(
+    player_a: str,
+    player_b: str,
+    metric: str = "aces",
+    surface: str | None = None,
+    limit: int = 20,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Zwraca ujednoliconą serię bezpośrednich meczów A vs B (po jednym wierszu na mecz)."""
+    if not db_path.exists() or not player_a or not player_b or player_a == player_b:
+        return []
+
+    if repo_db is not None:
+        for fn_name in ("fetch_head_to_head_series", "get_h2h_series"):
+            fn = getattr(repo_db, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(player_a, player_b, metric=metric, surface=surface, limit=limit)
+                    if isinstance(res, list) and res:
+                        return res
+                except Exception:
+                    pass
+
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "player_match_stats" not in tables:
+            return []
+        cols = _get_table_columns(conn, "player_match_stats")
+        required = {"match_id", "player_name", "metric", "value"}
+        if not required.issubset(cols):
+            return []
+
+        has_surface = "surface" in cols
+        has_tourney = "tourney_name" in cols
+        has_date = "match_date" in cols
+
+        sql = f"""
+            SELECT
+                a.match_id,
+                {('COALESCE(a.match_date, b.match_date, "")' if has_date else '""')} AS match_date,
+                {('COALESCE(a.tourney_name, b.tourney_name, "")' if has_tourney else '""')} AS tourney_name,
+                {('COALESCE(a.surface, b.surface, "Unknown")' if has_surface else '"Unknown"')} AS surface,
+                a.value AS val_a,
+                b.value AS val_b
+            FROM player_match_stats a
+            JOIN player_match_stats b
+              ON a.match_id = b.match_id
+             AND LOWER(a.metric) = LOWER(b.metric)
+            WHERE LOWER(a.player_name) = LOWER(?)
+              AND LOWER(b.player_name) = LOWER(?)
+              AND LOWER(a.metric) = LOWER(?)
+        """
+        params: list[Any] = [player_a, player_b, metric]
+        if has_surface and surface and surface != "ALL":
+            sql += " AND LOWER(COALESCE(a.surface, b.surface, '')) = LOWER(?)"
+            params.append(surface)
+        sql += f" ORDER BY {('match_date DESC, a.match_id DESC' if has_date else 'a.match_id DESC')} LIMIT ?"
+        params.append(limit)
+
+        rows = conn.execute(sql, params).fetchall()
+        series: list[dict[str, Any]] = []
+        for match_id, m_date, tourney, surf, val_a, val_b in rows:
+            try:
+                fa = float(val_a)
+                fb = float(val_b)
+            except (TypeError, ValueError):
+                continue
+            series.append(
+                {
+                    "match_id": match_id,
+                    "match_date": m_date or "",
+                    "tourney_name": tourney or "",
+                    "surface": surf or "Unknown",
+                    "val_a": fa,
+                    "val_b": fb,
+                    "match_total": fa + fb,
+                }
             )
-            return
-
-        col1, col2 = st.columns(2)
-        for col, name, st_data in ((col1, p1, s1), (col2, p2, s2)):
-            with col:
-                st.markdown(f"**{name}**")
-                m1, m2 = st.columns(2)
-                m1.metric(
-                    "Śr. asów",
-                    f"{st_data['aces_avg']:.2f}",
-                    f"n={st_data['aces_n']}",
-                    delta_color="off",
-                )
-                m2.metric(
-                    "Śr. DF",
-                    f"{st_data['df_avg']:.2f}",
-                    f"n={st_data['df_n']}",
-                    delta_color="off",
-                )
-                a_h2h = (
-                    f"{st_data['h2h_aces_avg']:.2f} (n={st_data['h2h_aces_n']})"
-                    if st_data["h2h_aces_avg"] is not None
-                    else "—"
-                )
-                d_h2h = (
-                    f"{st_data['h2h_df_avg']:.2f} (n={st_data['h2h_df_n']})"
-                    if st_data["h2h_df_avg"] is not None
-                    else "—"
-                )
-                st.caption(f"H2H średnie: Asy {a_h2h} · DF {d_h2h}")
-
-        all_years = sorted(
-            {y["year"] for y in s1["yearly"]} | {y["year"] for y in s2["yearly"]},
-            reverse=True,
-        )
-        if all_years:
-            st.caption("Dane z poprzednich lat (kliknij rok, aby rozwinąć):")
-            y1_map = {y["year"]: y for y in s1["yearly"]}
-            y2_map = {y["year"]: y for y in s2["yearly"]}
-            for yr in all_years:
-                with st.expander(f"Rok {yr} ({surface_db})", expanded=False):
-                    ec1, ec2 = st.columns(2)
-                    for ecol, name, ymap in ((ec1, p1, y1_map), (ec2, p2, y2_map)):
-                        row = ymap.get(yr)
-                        with ecol:
-                            st.markdown(f"**{name}**")
-                            if not row:
-                                st.caption("Brak meczów w bazie.")
-                            else:
-                                a_txt = (
-                                    f"{row['aces_avg']:.2f} (n={row['aces_n']})"
-                                    if row["aces_avg"] is not None
-                                    else "—"
-                                )
-                                d_txt = (
-                                    f"{row['df_avg']:.2f} (n={row['df_n']})"
-                                    if row["df_avg"] is not None
-                                    else "—"
-                                )
-                                st.write(f"Asy: **{a_txt}** · DF: **{d_txt}**")
+        return series
+    except Exception:
+        return []
+    finally:
+        conn.close()
 
 
-def _render_court_banner(match: dict[str, str], db_rows_surface: int) -> None:
-    surface_raw = match.get("surface", "Hard")
-    tournament = match.get("tournament", "")
-    profile = get_court_profile(surface=surface_raw, tournament=tournament)
-
-    tier = max(1, min(5, int(profile.speed_tier)))
-    tier_bar = "●" * tier + "○" * (5 - tier)
-
-    with st.container(border=True):
-        top_left, top_right = st.columns([3, 1])
-        with top_left:
-            st.markdown(f"### Kort i warunki: {tournament or 'Turniej WTA'}")
-            st.caption(f"Mecz: {match['time']} | {match['p1']} vs {match['p2']}")
-        with top_right:
-            st.metric("Rekordy (kort)", db_rows_surface)
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Nawierzchnia", profile.surface)
-        c2.metric("Szybkość", profile.speed_label, delta=tier_bar, delta_color="off")
-        c3.metric("Kozioł", profile.bounce)
-
-        st.write(profile.summary)
-        st.caption(f"Kontekst serwisowy: {profile.serving_note}")
+def safe_avg(rows: list[dict[str, Any]], field: str = "value") -> float | None:
+    vals: list[float] = []
+    for r in rows:
+        raw = r.get(field)
+        try:
+            if raw is not None and str(raw).strip() != "":
+                vals.append(float(raw))
+        except ValueError:
+            continue
+    return (sum(vals) / len(vals)) if vals else None
 
 
-def _median(values: list[float]) -> float:
-    s = sorted(values)
-    n = len(s)
-    mid = n // 2
-    return s[mid] if n % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
+def empirical_over_prob(totals: list[float], line: float) -> float | None:
+    if not totals:
+        return None
+    hits = sum(1 for x in totals if x > line)
+    return hits / len(totals)
 
 
-def _h2h_consistency_factor(
-    values: list[float],
-    line: float,
-) -> tuple[float, str, int, str]:
-    """
-    Zwraca (mnożnik_wagi, etykieta_tendencji, streak, kierunek_serii) dla serii H2H
-    (zakładając kolejność od najnowszych):
-    - 1 wyskok nie podbija wagi na max,
-    - kolejny mecz w tym samym kierunku (seria/streak) podbija wagę i znosi karę za dawny pik.
-    """
-    n = len(values)
-    if n == 0:
-        return 0.0, "brak H2H", 0, "—"
-    if n == 1:
-        direction = "OVER" if values[0] > line else "UNDER"
-        return 0.45, "1 mecz (brak trendu)", 1, direction
-
-    hits = [v > line for v in values]
-    hit_rate = sum(1 for h in hits if h) / n
-    directional_strength = abs(hit_rate - 0.5) * 2.0  # 0.0 = chaos, 1.0 = pełna zgodność
-
-    last_dir = hits[0]
-    streak = 0
-    for h in hits:
-        if h == last_dir:
-            streak += 1
-        else:
-            break
-    direction = "OVER" if last_dir else "UNDER"
-
-    streak_bonus = min(0.35, max(0, streak - 1) * 0.12)
-
-    recent_cluster = values[: min(3, n)]
-    cluster_spread = max(recent_cluster) - min(recent_cluster)
-    med = _median(values)
-    mad = sum(abs(v - med) for v in values) / n
-
-    if streak >= 2 and cluster_spread <= max(2.0, line * 0.4):
-        dispersion_penalty = min(0.15, mad / max(line, 1.0) * 0.12)
-    else:
-        dispersion_penalty = min(0.45, mad / max(line, 1.0) * 0.35)
-
-    factor = 0.50 + 0.55 * directional_strength + streak_bonus - dispersion_penalty
-    factor = max(0.35, min(1.35, factor))
-
-    if streak >= 3 and directional_strength >= 0.6:
-        label = f"potwierdzona seria ({streak}x {direction})"
-    elif streak >= 2 and dispersion_penalty <= 0.20:
-        label = f"powtarzalny trend ({streak}x {direction})"
-    elif directional_strength >= 0.6:
-        label = "umiarkowana tendencja"
-    else:
-        label = "szum / rozjazd"
-
-    return factor, label, streak, direction
+def blend_probabilities(recent_p: float, h2h_p: float | None, h2h_n: int) -> float:
+    if h2h_p is None or h2h_n <= 0:
+        return recent_p
+    h2h_weight = min(0.35, 0.12 * math.log1p(h2h_n))
+    return (1.0 - h2h_weight) * recent_p + h2h_weight * h2h_p
 
 
-def _calc_blended_metrics(
-    recent_values: list[float],
-    h2h_values: list[float],
-    line: float,
-    odds: float,
-    limit_matches: int = 0,
-    h2h_base_weight: float = 0.70,
-) -> dict[str, float | int | str | bool | None]:
-    effective_recent = recent_values[:limit_matches] if limit_matches > 0 else recent_values
-    n_recent = len(effective_recent)
-    n_h2h = len(h2h_values)
-
-    if n_recent == 0 and n_h2h == 0:
-        return {"status": "NO_DATA", "n_recent": 0, "n_h2h": 0}
-    if n_recent < MIN_SAMPLE and n_h2h == 0:
-        return {
-            "status": "SKIP_LOW_SAMPLE",
-            "n_recent": n_recent,
-            "n_h2h": 0,
-            "avg": sum(effective_recent) / n_recent,
-        }
-
-    p_recent = (
-        sum(1 for v in effective_recent if v > line) / n_recent
-        if n_recent > 0
-        else None
-    )
-    p_h2h = (
-        sum(1 for v in h2h_values if v > line) / n_h2h
-        if n_h2h > 0
-        else None
-    )
-
-    trend_label = "brak H2H"
-    trend_factor = 0.0
-    streak = 0
-    direction = "—"
-
-    if p_recent is None:
-        w_h2h = 1.0
-        p_blend = p_h2h or 0.0
-    elif p_h2h is None:
-        w_h2h = 0.0
-        p_blend = p_recent
-    else:
-        if n_h2h >= 5:
-            sample_scale = 1.0
-        elif n_h2h >= 3:
-            sample_scale = 0.85
-        elif n_h2h == 2:
-            sample_scale = 0.65
-        else:
-            sample_scale = 0.45
-
-        trend_factor, trend_label, streak, direction = _h2h_consistency_factor(
-            h2h_values, line
-        )
-        w_h2h = max(0.0, min(0.90, h2h_base_weight * sample_scale * trend_factor))
-        p_blend = (1.0 - w_h2h) * p_recent + w_h2h * p_h2h
-
-    fair_odds = (1.0 / p_blend) if p_blend > 0 else math.inf
-    ev_pct = (p_blend * odds - 1.0) * 100.0
-
-    avg_recent = (sum(effective_recent) / n_recent) if n_recent else 0.0
-    med_h2h = _median(h2h_values) if n_h2h else 0.0
-    avg_blend = (1.0 - w_h2h) * avg_recent + w_h2h * med_h2h if n_h2h else avg_recent
-
-    regime_gap = (
-        abs((p_h2h - p_recent) * 100.0)
-        if (p_h2h is not None and p_recent is not None)
-        else 0.0
-    )
-
-    return {
-        "status": "OK",
-        "n_recent": n_recent,
-        "n_h2h": n_h2h,
-        "w_h2h_pct": w_h2h * 100.0,
-        "trend_label": trend_label,
-        "trend_factor": trend_factor,
-        "streak": streak,
-        "direction": direction,
-        "p_recent_pct": (p_recent or 0.0) * 100.0,
-        "p_h2h_pct": (p_h2h or 0.0) * 100.0 if p_h2h is not None else None,
-        "p_pct": p_blend * 100.0,
-        "fair_odds": fair_odds,
-        "ev_pct": ev_pct,
-        "avg": avg_blend,
-        "med_h2h": med_h2h if n_h2h else None,
-        "regime_mismatch": regime_gap >= 25.0 and trend_factor >= 0.85,
-        "regime_gap": regime_gap,
-    }
+def log_result(entry: dict[str, Any], path: Path = RESULTS_LOG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = ["match", "market", "line", "odds", "fair_odds", "ev_pct", "stake_u", "note"]
+    exists = path.exists()
+    with path.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not exists:
+            writer.writeheader()
+        writer.writerow({k: entry.get(k, "") for k in fieldnames})
 
 
+# ---------------------------------------------------------------------------
+# UI główne
+# ---------------------------------------------------------------------------
 def main() -> None:
-    st.set_page_config(page_title="Ases-Faults · Streamlit", layout="wide")
-    init_db(DB_PATH)
-    ensure_wta_import_schema(DB_PATH)
+    st.title("Ases-Faults — WTA Analytics")
 
-    st.title("Ases-Faults (WTA)")
-    st.caption("Harmonogram na 2026-12-21 · Kalkulator linii (asy / DF)")
-
-    match_idx = st.selectbox(
-        "Wybierz mecz (automatycznie ustawia kort i baner)",
-        options=list(range(len(SCHEDULE))),
-        format_func=lambda i: (
-            f"{SCHEDULE[i]['time']} | {SCHEDULE[i]['p1']} vs {SCHEDULE[i]['p2']} "
-            f"[{SCHEDULE[i]['tournament']} ({SCHEDULE[i]['surface']})]"
-        ),
+    profiles = load_tournament_profiles()
+    tourney_options = sorted(
+        {
+            (r.get("tournament", "").strip(), r.get("surface", "Hard").strip(), r.get("year", "").strip())
+            for r in profiles
+            if r.get("tournament")
+        }
     )
-    selected_match = SCHEDULE[match_idx]
-    match_surface_db = _normalize_db_surface(selected_match["surface"])
-    surface_rows_count = _count_stats_rows(match_surface_db)
-
-    _render_match_comparison(selected_match, match_surface_db)
-    _render_court_banner(selected_match, surface_rows_count)
-
-    match_players = [
-        p
-        for p in (
-            selected_match.get("p1", "").strip(),
-            selected_match.get("p2", "").strip(),
-        )
-        if p
-    ]
-    player_options = [*match_players, CUSTOM_PLAYER_OPTION]
-
-    selected_player_choice = st.selectbox(
-        "Zawodniczka (z wybranego meczu)",
-        options=player_options,
-        key=f"calc_player_select_{match_idx}",
-    )
-    if selected_player_choice == CUSTOM_PLAYER_OPTION:
-        active_player = st.text_input(
-            "Zawodniczka (wpisz ręcznie)",
-            value="",
-            placeholder="np. Diana Shnaider",
-            key=f"calc_player_custom_{match_idx}",
-        )
-    else:
-        active_player = selected_player_choice
-
-    p1_name = selected_match.get("p1", "").strip()
-    p2_name = selected_match.get("p2", "").strip()
-    if active_player.strip().lower() == p1_name.lower():
-        default_opponent = p2_name
-    elif active_player.strip().lower() == p2_name.lower():
-        default_opponent = p1_name
-    else:
-        default_opponent = ""
 
     with st.sidebar:
-        st.subheader("Baza WTA (per kort)")
-        st.caption(f"Wszystkie rekordy: {_count_stats_rows()}")
-        st.caption(f"Kort {match_surface_db}: {surface_rows_count}")
-
-        scope_player = st.checkbox(
-            "Zawęź import tylko do wybranej zawodniczki",
-            value=False,
-        )
-
-        if st.button(f"Dociągnij tylko {match_surface_db}", use_container_width=True):
-            stats = _sync_for_match_surface(
-                surface=match_surface_db,
-                player=active_player,
-                scope_player=scope_player,
-            )
-            st.success(
-                f"{match_surface_db} | Pliki: {stats['files']} | "
-                f"Dodano: {stats['inserted']} | Duplikaty: {stats['skipped_duplicates']}"
-            )
-
-        if st.button("Importuj wszystkie korty (2020–2026)", use_container_width=True):
-            with st.spinner("Importuję wszystkie nawierzchnie..."):
-                stats = import_wta_archive_dir(WTA_DIR, DB_PATH)
-            _count_stats_rows.clear()
-            _list_players.clear()
-            st.success(
-                f"Pliki: {stats['files']} | Dodano: {stats['inserted']} | "
-                f"Duplikaty: {stats['skipped_duplicates']}"
-            )
-
-    st.subheader("Kalkulator linii")
-    players_on_surface = _list_players(match_surface_db)
-    query_player = (active_player or "").strip().lower()
-    needle = query_player if query_player else "diana"
-    matches_hint = [p for p in players_on_surface if needle in p.lower()]
-    if matches_hint:
-        st.caption(f"Dopasowania ({needle}): " + ", ".join(matches_hint[:8]))
-
-    surface_options = ["Hard", "Clay", "Grass", "Carpet"]
-    default_surface_idx = (
-        surface_options.index(match_surface_db)
-        if match_surface_db in surface_options
-        else 0
-    )
-
-    with st.form("line_calculator"):
-        st.caption(f"Wybrana zawodniczka: **{active_player or '—'}**")
-        opponent_input = st.text_input(
-            "Rywalka (do kontekstu H2H w Fair Odds / EV)",
-            value=default_opponent,
-        )
-        metric = st.selectbox("Metryka", options=["aces", "df"])
-        surface = st.selectbox(
-            "Nawierzchnia",
-            options=surface_options,
-            index=default_surface_idx,
-        )
-        auto_fetch_surface = st.checkbox(
-            f"Przy liczeniu automatycznie dociągnij brakujące dane dla {surface}",
-            value=True,
-        )
-        limit_matches = st.number_input(
-            "Limit ostatnich meczów (0 = wszystkie)",
-            min_value=0,
-            max_value=200,
-            value=20,
-            step=5,
-        )
-        h2h_base_weight_pct = st.slider(
-            "Baza wagi H2H w Fair Odds / EV (%)",
-            min_value=0,
-            max_value=90,
-            value=70,
-            step=5,
-        )
-        line = st.number_input("Linia", min_value=0.0, value=6.5, step=0.5, format="%.2f")
-        odds = st.number_input(
-            "Kurs bukmachera",
-            min_value=1.01,
-            value=1.90,
-            step=0.05,
-            format="%.2f",
-        )
-        submitted = st.form_submit_button("Policz")
-
-    if submitted:
-        player_clean = (active_player or "").strip()
-        if not player_clean:
-            st.warning("Wpisz lub wybierz zawodniczkę przed przeliczeniem.")
-            return
-
-        norm_surface = _normalize_db_surface(surface)
-        if auto_fetch_surface and _count_stats_rows(norm_surface) == 0:
-            _sync_for_match_surface(
-                surface=norm_surface,
-                player=player_clean,
-                scope_player=False,
-            )
-
-        limit_arg = None if int(limit_matches) == 0 else int(limit_matches)
-        recent_series = fetch_player_series(
-            player=player_clean,
-            metric=metric,
-            surface=norm_surface,
-            limit=limit_arg,
-            db_path=DB_PATH,
-        )
-        opp_clean = (opponent_input or "").strip()
-        h2h_series = (
-            fetch_head_to_head_series(
-                player=player_clean,
-                opponent=opp_clean,
-                metric=metric,
-                surface=None,
-                db_path=DB_PATH,
-            )
-            if opp_clean
-            else []
-        )
-
-        res = _calc_blended_metrics(
-            recent_values=recent_series,
-            h2h_values=h2h_series,
-            line=float(line),
-            odds=float(odds),
-            limit_matches=int(limit_matches),
-            h2h_base_weight=float(h2h_base_weight_pct) / 100.0,
-        )
-
-        if res["status"] == "NO_DATA":
-            st.warning("NO_DATA — brak danych w bazie dla tej kombinacji.")
-        elif res["status"] == "SKIP_LOW_SAMPLE":
-            st.info(
-                f"SKIP_LOW_SAMPLE — próba n={res['n_recent']} < {MIN_SAMPLE} "
-                f"(śr. {res['avg']:.2f}). FOMO: pomijamy typ."
-            )
+        st.header("Kontekst meczu")
+        if tourney_options:
+            labels = [f"{t} ({s}, {y})" for t, s, y in tourney_options]
+            idx = st.selectbox("Turniej", range(len(labels)), format_func=lambda i: labels[i])
+            tourney_name, surface, year = tourney_options[idx]
         else:
-            if res["regime_mismatch"]:
-                st.warning(
-                    f"Efekt matchup / return: H2H mocno odstaje od ogólnej próby "
-                    f"({res['regime_gap']:.1f} pp) przy potwierdzonej tendencji."
-                )
+            tourney_name = st.text_input("Turniej", value="Brisbane International")
+            surface = st.selectbox("Nawierzchnia", ["Hard", "Clay", "Grass", "Carpet"])
+            year = st.text_input("Rok", value="2026")
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Próba (ostatnie / H2H)", f"{res['n_recent']} / {res['n_h2h']}")
-            m2.metric(
-                "Trafienia blend (p%)",
-                f"{res['p_pct']:.1f}%",
-                f"poprz: {res['p_recent_pct']:.1f}%",
-                delta_color="off",
-            )
-            fair_txt = (
-                "∞" if math.isinf(res["fair_odds"]) else f"{res['fair_odds']:.2f}"
-            )
-            m3.metric("Fair Odds (blend)", fair_txt)
-            m4.metric("EV% (blend)", f"{res['ev_pct']:+.2f}%")
+        metric = st.selectbox("Rynek", ["aces", "df"], format_func=lambda m: "Asy" if m == "aces" else "Podwójne błędy (DF)")
+        window_n = st.slider("Okno ostatnich meczów", min_value=3, max_value=25, value=10)
+        h2h_surface_only = st.checkbox("H2H tylko na tej nawierzchni", value=False)
 
-            h2h_p_txt = (
-                f"{res['p_h2h_pct']:.1f}%"
-                if res["p_h2h_pct"] is not None
-                else "brak"
+    render_court_banner(tourney_name, surface, year, profiles)
+
+    tab_h2h, tab_ev, tab_data = st.tabs(["H2H i forma", "Fair Odds / EV%", "Dane i logi"])
+
+    with tab_h2h:
+        db_players = list_players_from_db()
+        col_a, col_b = st.columns(2)
+        with col_a:
+            p1 = (
+                st.selectbox("Zawodniczka A", db_players, key="player_a_select")
+                if db_players
+                else st.text_input("Zawodniczka A", key="player_a_input")
             )
-            med_txt = (
-                f"{res['med_h2h']:.1f}"
-                if res["med_h2h"] is not None
-                else "—"
-            )
-            st.caption(
-                f"Waga H2H: {res['w_h2h_pct']:.0f}% · Trafienia H2H: {h2h_p_txt} · "
-                f"Tendencja H2H: {res['trend_label']} (x{res['trend_factor']:.2f}) · "
-                f"Mediana H2H: {med_txt} · Śr. blend: {res['avg']:.2f}"
+        with col_b:
+            default_b = 1 if len(db_players) > 1 else 0
+            p2 = (
+                st.selectbox("Zawodniczka B", db_players, index=default_b, key="player_b_select")
+                if db_players
+                else st.text_input("Zawodniczka B", key="player_b_input")
             )
 
-            if st.button("Zapisz do results_log"):
-                insert_result_log(
-                    payload={
-                        "match_id": f"2026-12-21-{match_idx}",
-                        "player": player_clean,
-                        "metric": metric,
-                        "surface": norm_surface,
-                        "line": float(line),
-                        "odds": float(odds),
-                        "n": int(res["n_recent"]),
-                        "p_hit": float(res["p_pct"]) / 100.0,
-                        "fair_odds": (
-                            None
-                            if math.isinf(res["fair_odds"])
-                            else float(res["fair_odds"])
-                        ),
-                        "ev_pct": float(res["ev_pct"]),
-                        "model_ver": f"wta-h2h-trend-w{int(res['w_h2h_pct'])}",
-                    },
-                    db_path=DB_PATH,
-                )
-                st.success("Zapisano wpis do results_log.")
+        if p1 and p2 and p1 == p2:
+            st.warning("Wybierz dwie różne zawodniczki, aby policzyć H2H.")
+
+        recent_a = fetch_player_recent_stats(p1, metric=metric, surface=surface, limit=window_n)
+        recent_b = fetch_player_recent_stats(p2, metric=metric, surface=surface, limit=window_n)
+        avg_a = safe_avg(recent_a)
+        avg_b = safe_avg(recent_b)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric(f"{p1 or 'A'} — śr. ({metric})", f"{avg_a:.2f}" if avg_a is not None else "—")
+        m2.metric(f"{p2 or 'B'} — śr. ({metric})", f"{avg_b:.2f}" if avg_b is not None else "—")
+        comb = (avg_a + avg_b) if (avg_a is not None and avg_b is not None) else None
+        m3.metric("Suma średnich (mecz)", f"{comb:.2f}" if comb is not None else "—")
+
+        h2h_surf_filter = surface if h2h_surface_only else "ALL"
+        h2h_rows = fetch_head_to_head_series(p1, p2, metric=metric, surface=h2h_surf_filter, limit=20)
+        h2h_avg_a = safe_avg(h2h_rows, "val_a")
+        h2h_avg_b = safe_avg(h2h_rows, "val_b")
+        h2h_avg_total = safe_avg(h2h_rows, "match_total")
+
+        st.divider()
+        st.subheader(f"H2H średnie ({h2h_surf_filter}) — mecze: {len(h2h_rows)}")
+        h1, h2, h3 = st.columns(3)
+        h1.metric(f"H2H {p1 or 'A'}", f"{h2h_avg_a:.2f}" if h2h_avg_a is not None else "—")
+        h2.metric(f"H2H {p2 or 'B'}", f"{h2h_avg_b:.2f}" if h2h_avg_b is not None else "—")
+        h3.metric("H2H suma / mecz", f"{h2h_avg_total:.2f}" if h2h_avg_total is not None else "—")
+
+        if h2h_rows:
+            st.dataframe(h2h_rows, width="stretch")
+
+        st.divider()
+        line_ref = st.number_input("Linia referencyjna (over)", min_value=0.5, max_value=40.0, value=6.5, step=0.5)
+        totals_a = [float(r["value"]) for r in recent_a if r.get("value") is not None]
+        totals_b = [float(r["value"]) for r in recent_b if r.get("value") is not None]
+        comb_totals = [a + b for a, b in zip(totals_a, totals_b)]
+        emp_recent_p = empirical_over_prob(comb_totals, line_ref)
+        emp_h2h_p = empirical_over_prob([float(r["match_total"]) for r in h2h_rows], line_ref)
+
+        b1, b2, b3 = st.columns(3)
+        recent_p = b1.number_input(
+            "P(over) z formy",
+            min_value=0.01,
+            max_value=0.99,
+            value=round(emp_recent_p, 2) if emp_recent_p is not None else 0.55,
+            step=0.01,
+        )
+        h2h_p = b2.number_input(
+            "P(over) z H2H",
+            min_value=0.0,
+            max_value=1.0,
+            value=round(emp_h2h_p, 2) if emp_h2h_p is not None else 0.0,
+            step=0.01,
+        )
+        h2h_n = b3.number_input("Liczba meczów H2H", min_value=0, max_value=30, value=len(h2h_rows), step=1)
+        p_final = blend_probabilities(recent_p, h2h_p if h2h_n > 0 else None, int(h2h_n))
+        p_final = max(0.01, min(0.99, p_final))
+        st.write(f"Skorygowane P(over): **{p_final:.1%}** | Fair Odds: **{1.0 / p_final:.2f}**")
+
+    with tab_ev:
+        st.subheader("Kalkulator Fair Odds i EV%")
+        c1, c2, c3, c4 = st.columns(4)
+        prob = c1.number_input("Szacowane P(trafienia)", min_value=0.01, max_value=0.99, value=0.55, step=0.01)
+        book_odds = c2.number_input("Kurs bukmachera", min_value=1.01, max_value=50.0, value=1.90, step=0.01)
+        line = c3.text_input("Linia (np. 6.5)", value="6.5")
+        stake_u = c4.number_input("Stawka (u)", min_value=0.0, max_value=100.0, value=1.0, step=0.25)
+
+        fair_odds = 1.0 / prob
+        ev_pct = (prob * book_odds - 1.0) * 100.0
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Fair Odds", f"{fair_odds:.2f}")
+        k2.metric("EV%", f"{ev_pct:+.2f}%")
+        k3.metric("Decyzja", "GRAĆ (+EV)" if ev_pct > 0 else "PASS / SKIP")
+
+        note = st.text_input("Notatka do kuponu", placeholder="np. szybki kort, wiatr, H2H")
+        if st.button("Zapisz do results_log.csv"):
+            log_result(
+                {
+                    "match": f"{tourney_name} ({year})",
+                    "market": metric,
+                    "line": line,
+                    "odds": book_odds,
+                    "fair_odds": round(fair_odds, 2),
+                    "ev_pct": round(ev_pct, 2),
+                    "stake_u": stake_u,
+                    "note": note,
+                }
+            )
+            st.success("Zapisano wpis do `data/results_log.csv`.")
+
+    with tab_data:
+        st.write(f"Ścieżka bazy SQLite: `{DB_PATH}` (istnieje: `{DB_PATH.exists()}`)")
+        st.write(f"Ścieżka profili turniejów: `{PROFILES_PATH}` (istnieje: `{PROFILES_PATH.exists()}`)")
+        st.write(f"Katalog CSV WTA: `{WTA_DIR}` (istnieje: `{WTA_DIR.exists()}`)")
+        if profiles:
+            st.dataframe(profiles[:50], width="stretch")
+        if RESULTS_LOG_PATH.exists():
+            st.caption("Ostatnie logi z `data/results_log.csv`")
+            with RESULTS_LOG_PATH.open("r", encoding="utf-8", errors="replace", newline="") as f:
+                st.dataframe(list(csv.DictReader(f))[-25:], width="stretch")
 
 
 if __name__ == "__main__":
