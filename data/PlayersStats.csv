@@ -1,1 +1,5 @@
+player,metric,surface,values
+Player A,aces,Hard,6;8;5;9;7;4;10;6
+Player A,df,Hard,3;4;2;5;3;2;4;3
+Player C,df,Hard,5;6;4;7;5;6;4;8
 
