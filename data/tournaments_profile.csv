@@ -1,0 +1,27 @@
+tournament,surface,year,matches_n,avg_aces_match,avg_df_match,ace_pct_ref,speed_idx_ref,court_tag
+Bogota,Clay,2026,31,2.55,9.26,,,
+Charleston,Clay,2026,47,4.21,6.04,,,
+Linz,Clay,2026,27,6.73,7.12,,,
+Madrid,Clay,2026,95,5.76,7.43,,,
+Rabat,Clay,2026,31,2.84,6.48,,,
+Roland Garros,Clay,2026,127,,,,,
+Rome,Clay,2026,95,3.83,6.93,,,
+Rouen,Clay,2026,31,5.47,6.67,,,
+Strasbourg,Clay,2026,27,3.96,7.48,,,
+Stuttgart,Clay,2026,27,8.11,7.33,,,
+Abu Dhabi,Hard,2026,27,4.26,7.7,,,
+Adelaide,Hard,2026,29,4.61,7.79,9.8,1.01,medium_hard
+Auckland,Hard,2026,31,5.58,6.0,11.8,1.12,medium_fast_hard
+Austin,Hard,2026,31,6.06,8.32,,,
+Australian Open,Hard,2026,127,5.94,6.7,11.9,1.11,medium_hard
+Brisbane,Hard,2026,47,8.45,7.6,14.6,1.14,fast_hard
+Cluj-Napoca,Hard,2026,31,4.45,5.81,,,
+Doha,Hard,2026,55,6.38,5.91,,,
+Dubai,Hard,2026,55,6.69,7.92,,,
+Hobart,Hard,2026,31,5.17,6.27,,,medium_hard
+Indian Wells,Hard,2026,95,6.89,7.12,,,
+Merida,Hard,2026,27,2.26,7.22,,,
+Miami,Hard,2026,95,6.97,7.11,,,
+Ostrava,Hard,2026,29,4.66,5.93,,,
+United Cup,Hard,2026,25,,,,,medium_hard
+BJK Cup Qualifiers,Unknown,2026,22,,,,,
