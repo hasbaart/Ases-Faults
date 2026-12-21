@@ -1,6 +1,18 @@
-from pathlib import Path
 import csv
-import sqlite3
+from pathlib import Path
+
+
+def _parse_stat_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
+        return None
+    try:
+        num = int(float(val))
+        return num if num >= 0 else None
+    except ValueError:
+        return None
 
 
 def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
@@ -23,19 +35,6 @@ def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
             """
         )
         conn.commit()
-
-
-def _parse_stat_int(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    val = raw.strip()
-    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
-        return None
-    try:
-        num = int(float(val))
-        return num if num >= 0 else None
-    except ValueError:
-        return None
 
 
 def import_wta_archive_dir(
