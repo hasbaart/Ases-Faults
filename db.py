@@ -1,21 +1,73 @@
+from __future__ import annotations
+
 import csv
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
+
+DB_PATH = Path("data/ases_faults.db")
 
 
-def _parse_stat_int(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    val = raw.strip()
-    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
-        return None
+@contextmanager
+def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
     try:
-        num = int(float(val))
-        return num if num >= 0 else None
-    except ValueError:
-        return None
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path = DB_PATH) -> None:
+    with get_connection(db_path) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS player_match_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                player TEXT NOT NULL,
+                match_idx INTEGER NOT NULL,
+                surface TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                value REAL NOT NULL,
+                match_date TEXT,
+                source_key TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_player_match_stats_lookup
+            ON player_match_stats(player, surface, metric, match_idx DESC, id DESC)
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS results_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_id TEXT,
+                player TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                surface TEXT NOT NULL,
+                line REAL NOT NULL,
+                odds REAL NOT NULL,
+                n INTEGER NOT NULL,
+                p_hit REAL NOT NULL,
+                fair_odds REAL,
+                ev_pct REAL NOT NULL,
+                model_ver TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
 
 
 def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
+    """Lekka migracja pod importy archiwum WTA bez psucia istniejącego SQLite."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         cur = conn.cursor()
@@ -37,20 +89,48 @@ def ensure_wta_import_schema(db_path: Path = DB_PATH) -> None:
         conn.commit()
 
 
+def _parse_stat_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val or val.upper() in {"NA", "NAN", "NULL", "NONE"}:
+        return None
+    try:
+        num = int(float(val))
+        return num if num >= 0 else None
+    except ValueError:
+        return None
+
+
 def import_wta_archive_dir(
     wta_dir: Path,
     db_path: Path = DB_PATH,
     surfaces: set[str] | None = None,
     players: set[str] | None = None,
 ) -> dict[str, int]:
+    """
+    Importuje pliki wta_matches_*.csv z katalogu wta_dir, opcjonalnie
+    ograniczając się do wskazanych nawierzchni (np. {"Hard"}) i zawodniczek.
+    Zwraca statystyki: files, rows_seen, inserted, skipped_duplicates.
+    """
     ensure_wta_import_schema(db_path)
-    files = sorted(wta_dir.glob("wta_matches_*.csv"))
-    summary = {"files": len(files), "rows_seen": 0, "inserted": 0, "skipped_duplicates": 0}
+    wta_path = Path(wta_dir)
+    files = sorted(wta_path.glob("wta_matches_*.csv"))
+    summary = {
+        "files": len(files),
+        "rows_seen": 0,
+        "inserted": 0,
+        "skipped_duplicates": 0,
+    }
     if not files:
         return summary
 
-    allowed_surfaces = {s.strip().lower() for s in surfaces if s and s.strip()} if surfaces else None
-    allowed_players = {p.strip().lower() for p in players if p and p.strip()} if players else None
+    allowed_surfaces = (
+        {s.strip().lower() for s in surfaces if s and s.strip()} if surfaces else None
+    )
+    allowed_players = (
+        {p.strip().lower() for p in players if p and p.strip()} if players else None
+    )
     batch: list[tuple] = []
 
     for csv_file in files:
@@ -58,9 +138,11 @@ def import_wta_archive_dir(
             reader = csv.DictReader(f)
             for idx, row in enumerate(reader, start=1):
                 summary["rows_seen"] += 1
+
                 tourney_date = (row.get("tourney_date") or "").strip()
                 match_num = (row.get("match_num") or str(idx)).strip()
                 surface = (row.get("surface") or "Unknown").strip() or "Unknown"
+
                 if allowed_surfaces and surface.lower() not in allowed_surfaces:
                     continue
 
@@ -71,19 +153,34 @@ def import_wta_archive_dir(
 
                 winner = (row.get("winner_name") or "").strip()
                 loser = (row.get("loser_name") or "").strip()
+
                 entries = [
                     (winner, "W", "aces", _parse_stat_int(row.get("w_ace"))),
                     (winner, "W", "df", _parse_stat_int(row.get("w_df"))),
                     (loser, "L", "aces", _parse_stat_int(row.get("l_ace"))),
                     (loser, "L", "df", _parse_stat_int(row.get("l_df"))),
                 ]
+
                 for player, side, metric, val in entries:
                     if not player or val is None:
                         continue
                     if allowed_players and player.lower() not in allowed_players:
                         continue
-                    source_key = f"{csv_file.stem}:{tourney_date}:{match_num}:{side}:{metric}:{player}"
-                    batch.append((player, date_idx, surface, metric, float(val), tourney_date, source_key))
+                    source_key = (
+                        f"{csv_file.stem}:{tourney_date}:{match_num}:"
+                        f"{side}:{metric}:{player}"
+                    )
+                    batch.append(
+                        (
+                            player,
+                            date_idx,
+                            surface,
+                            metric,
+                            float(val),
+                            tourney_date,
+                            source_key,
+                        )
+                    )
 
     if not batch:
         return summary
@@ -113,6 +210,7 @@ def sync_surface_stats(
     db_path: Path = DB_PATH,
     player: str | None = None,
 ) -> dict[str, int]:
+    """Przełącza import na konkretny kort i dociąga do SQLite tylko dane z tej nawierzchni."""
     norm_surface = (surface or "Hard").strip()
     players_filter = {player.strip()} if player and player.strip() else None
     return import_wta_archive_dir(
@@ -121,3 +219,59 @@ def sync_surface_stats(
         surfaces={norm_surface},
         players=players_filter,
     )
+
+
+def fetch_player_series(
+    player: str,
+    metric: str,
+    surface: str,
+    limit: int | None = None,
+    db_path: Path = DB_PATH,
+) -> list[float]:
+    ensure_wta_import_schema(db_path)
+    query = """
+        SELECT value
+        FROM player_match_stats
+        WHERE LOWER(player) = LOWER(?)
+          AND LOWER(metric) = LOWER(?)
+          AND LOWER(surface) = LOWER(?)
+        ORDER BY match_idx DESC, id DESC
+    """
+    params: list[object] = [player.strip(), metric.strip(), surface.strip()]
+    if limit is not None and limit > 0:
+        query += " LIMIT ?"
+        params.append(int(limit))
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [float(r[0]) for r in rows]
+
+
+def insert_result_log(payload: dict, db_path: Path = DB_PATH) -> int:
+    ensure_wta_import_schema(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO results_log (
+                match_id, player, metric, surface, line, odds,
+                n, p_hit, fair_odds, ev_pct, model_ver
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.get("match_id"),
+                payload.get("player"),
+                payload.get("metric"),
+                payload.get("surface"),
+                payload.get("line"),
+                payload.get("odds"),
+                payload.get("n"),
+                payload.get("p_hit"),
+                payload.get("fair_odds"),
+                payload.get("ev_pct"),
+                payload.get("model_ver"),
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
