@@ -25,3 +25,19 @@ Miami,Hard,2026,95,6.97,7.11,,,
 Ostrava,Hard,2026,29,4.66,5.93,,,
 United Cup,Hard,2026,25,,,,,medium_hard
 BJK Cup Qualifiers,Unknown,2026,22,,,,,
+
+
+tournament,typical_start,surface,indoor,speed_index,altitude_m,balls,notes,lat,lon
+United Cup,12-27,Hard,No,40,20,Dunlop AO,Rozgrywki druzynowe (Perth/Sydney) - rozne warunki miedzy miastami,-31.95,115.86
+Brisbane,01-01,Hard,No,41,20,Dunlop AO,Szybki kort na start sezonu,-27.47,153.03
+Auckland,01-02,Hard,No,38,10,Wilson US Open,Wietrzny kort otwarty - duzy wplyw na DF,-36.85,174.76
+Adelaide,01-08,Hard,No,40,50,Dunlop AO,Szybki hard przed AO,-34.92,138.60
+Hobart,01-08,Hard,No,37,10,Dunlop AO,Chlodniejsze i wietrzne warunki na Tasmanii,-42.88,147.33
+Australian Open,01-14,Hard,No,42,30,Dunlop AO,Bardzo szybkie warunki w dzien; wieczorem wolniej,-37.82,144.98
+Linz,01-29,Hard,Yes,43,260,Dunlop AO,Szybka hala - dobry potencjal pod asy,48.31,14.29
+Abu Dhabi,02-05,Hard,No,35,5,Dunlop AO,Wieczorna wilgoc spowalnia pilke,24.47,54.37
+Cluj-Napoca,02-05,Hard,Yes,41,340,Wilson US Open,Szybka hala w Transylwanii,46.77,23.62
+Doha,02-11,Hard,No,36,10,Dunlop AO,Wiatr i piasek potrafia mocno psuc serwis,25.29,51.53
+Dubai,02-18,Hard,No,39,10,Dunlop AO,Szybszy niz Doha - cieplej i wyzszy kozol,25.24,55.34
+Austin,02-26,Hard,No,38,150,Wilson US Open,Srednioszybki hard w Teksasie,30.27,-97.74
+San Diego,02-26,Hard,No,34,20,Wilson US Open,Wolniejszy nadmorski hard,32.72,-117.16
