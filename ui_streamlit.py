@@ -49,7 +49,6 @@ def load_registry() -> pd.DataFrame:
     df["surface"] = df["surface"].fillna("Hard").astype(str).str.strip()
     df["typical_start"] = df["typical_start"].fillna("99-99").astype(str).str.strip()
     df["sort_key"] = df["typical_start"]
-    # United Cup (12-27) traktujemy jako otwarcie nowego sezonu
     df.loc[df["sort_key"] == "12-27", "sort_key"] = "00-00"
     df["norm_name"] = df["tournament"].apply(_norm_name)
     return df.sort_values(["sort_key", "tournament"]).reset_index(drop=True)
@@ -210,12 +209,17 @@ def render_sidebar(
 
     selected_row: pd.Series | None = None
     if not reg_df.empty:
+        reg_sorted = reg_df.copy()
+        reg_sorted["sort_key"] = reg_sorted["typical_start"].fillna("99-99").astype(str)
+        reg_sorted.loc[reg_sorted["sort_key"] == "12-27", "sort_key"] = "00-00"
+        reg_sorted = reg_sorted.sort_values(["sort_key", "tournament"]).reset_index(drop=True)
+
         options = [
             f"{r['typical_start']} | {r['tournament']} ({r['surface']})"
-            for _, r in reg_df.iterrows()
+            for _, r in reg_sorted.iterrows()
         ]
         selected_label = st.sidebar.selectbox("Turniej (kalendarzowo)", options, index=0)
-        selected_row = reg_df.iloc[options.index(selected_label)]
+        selected_row = reg_sorted.iloc[options.index(selected_label)]
     else:
         st.sidebar.warning("Brak pliku data/tournaments_registry.csv")
 
