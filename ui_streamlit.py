@@ -13,7 +13,6 @@ REG_PATH = DATA_DIR / "tournaments_registry.csv"
 PROFILE_PATH = DATA_DIR / "tournaments_profile.csv"
 DAILY_MATCHES_PATH = DATA_DIR / "daily_matches.csv"
 WTA_DIR = DATA_DIR / "wta"
-DB_PATH = ROOT / "ases_faults.db"
 RESULTS_LOG_PATH = ROOT / "results_log.csv"
 
 st.set_page_config(
@@ -189,10 +188,8 @@ def append_result_log(row: dict[str, Any]) -> None:
         "line",
         "prob",
         "odds",
-        "stake",
         "fair_odds",
         "ev_pct",
-        "note",
     ]
     file_exists = RESULTS_LOG_PATH.exists()
     with RESULTS_LOG_PATH.open("a", encoding="utf-8", newline="") as f:
@@ -200,6 +197,21 @@ def append_result_log(row: dict[str, Any]) -> None:
         if not file_exists:
             writer.writeheader()
         writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def render_coupon_badge(count: int) -> None:
+    badge_html = ""
+    if count > 0:
+        badge_html = (
+            f"<span style='background:#e11d48;color:#fff;font-weight:700;"
+            f"font-size:0.78rem;padding:2px 7px;border-radius:999px;margin-left:6px;'>"
+            f"{count}</span>"
+        )
+    st.markdown(
+        f"<div style='display:flex;align-items:center;gap:6px;margin-bottom:6px;'>"
+        f"<span style='font-size:0.95rem;color:#cbd5e1;'>Kupon</span>{badge_html}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_sidebar(
@@ -246,174 +258,183 @@ def render_sidebar(
     return selected_row, window, h2h_surface_only, parsed_pairs
 
 
-def render_tournament_overview(
-    selected_row: pd.Series,
-    profiles_df: pd.DataFrame,
-    hist_df: pd.DataFrame,
-) -> None:
+def render_tournament_spec(selected_row: pd.Series, profiles_df: pd.DataFrame, hist_df: pd.DataFrame) -> None:
     t_name = str(selected_row["tournament"])
     t_surface = str(selected_row["surface"])
-    t_start = str(selected_row["typical_start"])
     key = _norm_name(t_name)
 
-    st.subheader(f"{t_name} — {t_surface} (start ok. {t_start})")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Speed Index", str(selected_row.get("speed_index", "—")))
+    c2.metric("Indoor", str(selected_row.get("indoor", "—")))
+    c3.metric("Wysokość (m)", str(selected_row.get("altitude_m", "—")))
+    c4.metric("Piłki", str(selected_row.get("balls", "—")))
 
-    tab_spec, tab_history = st.tabs(["Specyfikacja kortu", "Historia turnieju"])
+    notes = selected_row.get("notes")
+    if pd.notna(notes) and str(notes).strip():
+        st.caption(f"Kort: {notes}")
 
-    with tab_spec:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Speed Index", str(selected_row.get("speed_index", "—")))
-        c2.metric("Indoor", str(selected_row.get("indoor", "—")))
-        c3.metric("Wysokość (m)", str(selected_row.get("altitude_m", "—")))
-        c4.metric("Piłki", str(selected_row.get("balls", "—")))
+    prof_sub = (
+        profiles_df[profiles_df["norm_name"].str.contains(key, na=False, regex=False)]
+        if not profiles_df.empty
+        else pd.DataFrame()
+    )
+    t_all = get_tournament_matches(hist_df, t_name)
 
-        notes = selected_row.get("notes")
-        if pd.notna(notes) and str(notes).strip():
-            st.caption(f"Kort: {notes}")
-
-        prof_sub = (
-            profiles_df[profiles_df["norm_name"].str.contains(key, na=False, regex=False)]
-            if not profiles_df.empty
-            else pd.DataFrame()
-        )
-        t_all = get_tournament_matches(hist_df, t_name)
-
-        avg_aces_hist = None
-        avg_df_hist = None
-        matches_hist = 0
-        if not t_all.empty:
-            matches_hist = len(t_all)
-            if {"w_ace", "l_ace"}.issubset(t_all.columns):
-                tot_a = (
-                    pd.to_numeric(t_all["w_ace"], errors="coerce")
-                    + pd.to_numeric(t_all["l_ace"], errors="coerce")
-                ).dropna()
-                if not tot_a.empty:
-                    avg_aces_hist = round(float(tot_a.mean()), 2)
-            if {"w_df", "l_df"}.issubset(t_all.columns):
-                tot_d = (
-                    pd.to_numeric(t_all["w_df"], errors="coerce")
-                    + pd.to_numeric(t_all["l_df"], errors="coerce")
-                ).dropna()
-                if not tot_d.empty:
-                    avg_df_hist = round(float(tot_d.mean()), 2)
-
-        pm = prof_sub.iloc[-1] if not prof_sub.empty else None
-        prof_aces = pm.get("avg_aces_match") if pm is not None else None
-        prof_df = pm.get("avg_df_match") if pm is not None else None
-        prof_n = pm.get("matches_n", pm.get("matches")) if pm is not None else None
-
-        s1, s2, s3, s4 = st.columns(4)
-        s1.metric("Mecze (archiwum)", str(matches_hist if matches_hist else (prof_n or "—")))
-        s2.metric(
-            "Śr. asów / mecz",
-            f"{_safe_float(prof_aces):.2f}"
-            if pm is not None and pd.notna(prof_aces)
-            else ("—" if avg_aces_hist is None else f"{avg_aces_hist:.2f}"),
-        )
-        s3.metric(
-            "Śr. DF / mecz",
-            f"{_safe_float(prof_df):.2f}"
-            if pm is not None and pd.notna(prof_df)
-            else ("—" if avg_df_hist is None else f"{avg_df_hist:.2f}"),
-        )
-        s4.metric("Court tag", str(pm.get("court_tag", "—")) if pm is not None else "—")
-
-    with tab_history:
-        t_all = get_tournament_matches(hist_df, t_name)
-        if t_all.empty or "season_year" not in t_all.columns:
-            st.info("Brak historycznych meczów tego turnieju w data/wta/wta_matches_*.csv.")
-            return
-
-        years_desc = sorted(
-            [int(y) for y in t_all["season_year"].dropna().unique().tolist()],
-            reverse=True,
-        )
-        chosen_year = st.selectbox(
-            "Wybierz rok",
-            years_desc,
-            index=0,
-            key=f"hist_year_{key}",
-        )
-
-        t_year = get_tournament_matches(hist_df, t_name, year=chosen_year).copy()
-        if t_year.empty:
-            st.info(f"Brak meczów dla {t_name} w {chosen_year}.")
-            return
-
-        yr_aces_txt = "—"
-        yr_df_txt = "—"
-        if {"w_ace", "l_ace"}.issubset(t_year.columns):
+    avg_aces_hist = None
+    avg_df_hist = None
+    matches_hist = 0
+    if not t_all.empty:
+        matches_hist = len(t_all)
+        if {"w_ace", "l_ace"}.issubset(t_all.columns):
             tot_a = (
-                pd.to_numeric(t_year["w_ace"], errors="coerce")
-                + pd.to_numeric(t_year["l_ace"], errors="coerce")
+                pd.to_numeric(t_all["w_ace"], errors="coerce")
+                + pd.to_numeric(t_all["l_ace"], errors="coerce")
             ).dropna()
             if not tot_a.empty:
-                yr_aces_txt = f"{tot_a.mean():.2f}"
-        if {"w_df", "l_df"}.issubset(t_year.columns):
+                avg_aces_hist = round(float(tot_a.mean()), 2)
+        if {"w_df", "l_df"}.issubset(t_all.columns):
             tot_d = (
-                pd.to_numeric(t_year["w_df"], errors="coerce")
-                + pd.to_numeric(t_year["l_df"], errors="coerce")
+                pd.to_numeric(t_all["w_df"], errors="coerce")
+                + pd.to_numeric(t_all["l_df"], errors="coerce")
             ).dropna()
             if not tot_d.empty:
-                yr_df_txt = f"{tot_d.mean():.2f}"
+                avg_df_hist = round(float(tot_d.mean()), 2)
 
-        k1, k2, k3 = st.columns(3)
-        k1.metric("Meczów w edycji", str(len(t_year)))
-        k2.metric(f"Śr. asów ({chosen_year})", yr_aces_txt)
-        k3.metric(f"Śr. DF ({chosen_year})", yr_df_txt)
+    pm = prof_sub.iloc[-1] if not prof_sub.empty else None
+    prof_aces = pm.get("avg_aces_match") if pm is not None else None
+    prof_df = pm.get("avg_df_match") if pm is not None else None
+    prof_n = pm.get("matches_n", pm.get("matches")) if pm is not None else None
 
-        finals = t_year[t_year.get("round", "") == "F"] if "round" in t_year.columns else pd.DataFrame()
-        if not finals.empty:
-            f_row = finals.iloc[0]
-            st.success(
-                f"Finał {chosen_year}: **{f_row.get('winner_name', '—')}** def. "
-                f"**{f_row.get('loser_name', '—')}** (`{f_row.get('score', '')}`)"
-            )
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Mecze (archiwum)", str(matches_hist if matches_hist else (prof_n or "—")))
+    s2.metric(
+        "Śr. asów / mecz",
+        f"{_safe_float(prof_aces):.2f}"
+        if pm is not None and pd.notna(prof_aces)
+        else ("—" if avg_aces_hist is None else f"{avg_aces_hist:.2f}"),
+    )
+    s3.metric(
+        "Śr. DF / mecz",
+        f"{_safe_float(prof_df):.2f}"
+        if pm is not None and pd.notna(prof_df)
+        else ("—" if avg_df_hist is None else f"{avg_df_hist:.2f}"),
+    )
+    s4.metric("Court tag", str(pm.get("court_tag", "—")) if pm is not None else "—")
 
-        round_order = {
-            "F": 1,
-            "SF": 2,
-            "QF": 3,
-            "R16": 4,
-            "R32": 5,
-            "R64": 6,
-            "R128": 7,
-            "RR": 8,
-            "BR": 9,
-        }
-        t_year["r_ord"] = t_year.get("round", "").map(round_order).fillna(99)
-        sort_cols = ["r_ord"] + (["match_num"] if "match_num" in t_year.columns else [])
-        t_year = t_year.sort_values(sort_cols, ascending=True)
 
-        st.markdown("#### Drabinka i wyniki meczów")
-        rounds = t_year["round"].dropna().unique().tolist() if "round" in t_year.columns else []
-        for rnd in rounds:
-            rnd_df = t_year[t_year["round"] == rnd]
-            with st.expander(f"Runda: {rnd} ({len(rnd_df)} meczów)", expanded=(rnd in ("F", "SF"))):
-                for _, m in rnd_df.iterrows():
-                    w_ace, l_ace = m.get("w_ace"), m.get("l_ace")
-                    w_df, l_df = m.get("w_df"), m.get("l_df")
+def render_tournament_history(selected_row: pd.Series, hist_df: pd.DataFrame) -> None:
+    t_name = str(selected_row["tournament"])
+    key = _norm_name(t_name)
 
-                    parts = []
-                    if pd.notna(w_ace) and pd.notna(l_ace):
-                        parts.append(f"Asy: {int(_safe_float(w_ace))}–{int(_safe_float(l_ace))}")
-                    if pd.notna(w_df) and pd.notna(l_df):
-                        parts.append(f"DF: {int(_safe_float(w_df))}–{int(_safe_float(l_df))}")
-                    stats_txt = f"  |  {' · '.join(parts)}" if parts else ""
+    t_all = get_tournament_matches(hist_df, t_name)
+    if t_all.empty or "season_year" not in t_all.columns:
+        st.info("Brak historycznych meczów tego turnieju w data/wta/wta_matches_*.csv.")
+        return
 
-                    st.write(
-                        f"**{m.get('winner_name', '—')}** def. {m.get('loser_name', '—')} — "
-                        f"`{m.get('score', '')}`{stats_txt}"
-                    )
+    years_desc = sorted(
+        [int(y) for y in t_all["season_year"].dropna().unique().tolist()],
+        reverse=True,
+    )
+    chosen_year = st.selectbox("Wybierz rok", years_desc, index=0, key=f"hist_year_{key}")
 
-        with st.expander("Pełna tabela wyników (CSV)", expanded=False):
-            cols = [
-                c
-                for c in ["round", "winner_name", "loser_name", "score", "w_ace", "l_ace", "w_df", "l_df", "minutes"]
-                if c in t_year.columns
-            ]
-            st.dataframe(t_year[cols].reset_index(drop=True), use_container_width=True)
+    t_year = get_tournament_matches(hist_df, t_name, year=chosen_year).copy()
+    if t_year.empty:
+        st.info(f"Brak meczów dla {t_name} w {chosen_year}.")
+        return
+
+    yr_aces_txt = "—"
+    yr_df_txt = "—"
+    if {"w_ace", "l_ace"}.issubset(t_year.columns):
+        tot_a = (
+            pd.to_numeric(t_year["w_ace"], errors="coerce")
+            + pd.to_numeric(t_year["l_ace"], errors="coerce")
+        ).dropna()
+        if not tot_a.empty:
+            yr_aces_txt = f"{tot_a.mean():.2f}"
+    if {"w_df", "l_df"}.issubset(t_year.columns):
+        tot_d = (
+            pd.to_numeric(t_year["w_df"], errors="coerce")
+            + pd.to_numeric(t_year["l_df"], errors="coerce")
+        ).dropna()
+        if not tot_d.empty:
+            yr_df_txt = f"{tot_d.mean():.2f}"
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Meczów w edycji", str(len(t_year)))
+    k2.metric(f"Śr. asów ({chosen_year})", yr_aces_txt)
+    k3.metric(f"Śr. DF ({chosen_year})", yr_df_txt)
+
+    finals = t_year[t_year.get("round", "") == "F"] if "round" in t_year.columns else pd.DataFrame()
+    if not finals.empty:
+        f_row = finals.iloc[0]
+        st.success(
+            f"Finał {chosen_year}: **{f_row.get('winner_name', '—')}** def. "
+            f"**{f_row.get('loser_name', '—')}** (`{f_row.get('score', '')}`)"
+        )
+
+    round_order = {
+        "F": 1, "SF": 2, "QF": 3, "R16": 4, "R32": 5, "R64": 6, "R128": 7, "RR": 8, "BR": 9,
+    }
+    t_year["r_ord"] = t_year.get("round", "").map(round_order).fillna(99)
+    sort_cols = ["r_ord"] + (["match_num"] if "match_num" in t_year.columns else [])
+    t_year = t_year.sort_values(sort_cols, ascending=True)
+
+    st.markdown("#### Drabinka i wyniki meczów")
+    rounds = t_year["round"].dropna().unique().tolist() if "round" in t_year.columns else []
+    for rnd in rounds:
+        rnd_df = t_year[t_year["round"] == rnd]
+        with st.expander(f"Runda: {rnd} ({len(rnd_df)} meczów)", expanded=(rnd in ("F", "SF"))):
+            for _, m in rnd_df.iterrows():
+                w_ace, l_ace = m.get("w_ace"), m.get("l_ace")
+                w_df, l_df = m.get("w_df"), m.get("l_df")
+
+                parts = []
+                if pd.notna(w_ace) and pd.notna(l_ace):
+                    parts.append(f"Asy: {int(_safe_float(w_ace))}–{int(_safe_float(l_ace))}")
+                if pd.notna(w_df) and pd.notna(l_df):
+                    parts.append(f"DF: {int(_safe_float(w_df))}–{int(_safe_float(l_df))}")
+                stats_txt = f"  |  {' · '.join(parts)}" if parts else ""
+
+                st.write(
+                    f"**{m.get('winner_name', '—')}** def. {m.get('loser_name', '—')} — "
+                    f"`{m.get('score', '')}`{stats_txt}"
+                )
+
+
+def render_coupon_tab() -> None:
+    coupon: list[dict[str, Any]] = st.session_state.setdefault("coupon", [])
+    if not coupon:
+        st.info("Kupon jest pusty. Wybierz mecz i kliknij **Dodaj do kuponu**.")
+        return
+
+    total_odds = 1.0
+    rows = []
+    for idx, item in enumerate(coupon, start=1):
+        odds_val = _safe_float(item.get("odds"), 1.0)
+        total_odds *= odds_val
+        rows.append(
+            {
+                "#": idx,
+                "Turniej": item.get("tournament", ""),
+                "Mecz": f"{item.get('player_a', '')} vs {item.get('player_b', '')}",
+                "Dla kogo": item.get("target_scope", ""),
+                "Rynek": item.get("market", ""),
+                "Linia": f"Over {item.get('line', '')}",
+                "Kurs": f"{odds_val:.2f}",
+                "EV%": f"{_safe_float(item.get('ev_pct')):+.2f}%",
+            }
+        )
+
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.metric("Kurs łączny (AKO)", f"{total_odds:.2f}")
+
+    c1, c2 = st.columns(2)
+    if c1.button("Usuń ostatni"):
+        coupon.pop()
+        st.rerun()
+    if c2.button("Wyczyść kupon"):
+        coupon.clear()
+        st.rerun()
 
 
 def render_match_and_ev(
@@ -429,11 +450,8 @@ def render_match_and_ev(
     if pair_labels:
         chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", pair_labels, index=0)
         player_a, player_b = parsed_pairs[pair_labels.index(chosen_pair)]
-
-    with st.expander("Ręczna korekta nazwisk (opcjonalnie)", expanded=not bool(pair_labels)):
-        col_p1, col_p2 = st.columns(2)
-        player_a = col_p1.text_input("Zawodniczka 1 (nadpisanie)", value=player_a)
-        player_b = col_p2.text_input("Zawodniczka 2 (nadpisanie)", value=player_b)
+    else:
+        st.info("Brak meczów na liście na dziś. Dodaj je w panelu bocznym.")
 
     surface = str(selected_row["surface"]) if selected_row is not None else "Hard"
     t_name = str(selected_row["tournament"]) if selected_row is not None else ""
@@ -476,12 +494,10 @@ def render_match_and_ev(
     if ref_val is not None:
         st.caption(f"Średnia referencyjna ({market}, ostatnie {window} na {surface}): **{ref_val:.2f}**")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
     line = c1.number_input("Linia (over)", min_value=0.5, max_value=50.0, value=6.5, step=0.5)
     prob = c2.number_input("Prawdopodobieństwo (0-1)", min_value=0.01, max_value=0.99, value=0.55, step=0.01)
     odds = c3.number_input("Kurs bukmachera", min_value=1.01, max_value=20.0, value=2.00, step=0.05)
-    stake = c4.number_input("Stawka (zł)", min_value=1.0, max_value=100000.0, value=50.0, step=5.0)
-    note = st.text_input("Notatka", placeholder="np. szybki kort, niski ref")
 
     fair_odds = round(1.0 / prob, 2) if prob > 0 else 0.0
     ev_pct = round((prob * odds - 1.0) * 100.0, 2)
@@ -492,25 +508,25 @@ def render_match_and_ev(
     m2.metric("EV%", f"{ev_pct:+.2f}%")
     m3.metric("Decyzja", decision)
 
-    if st.button("Zapisz do results_log.csv"):
-        append_result_log(
-            {
-                "tournament": t_name,
-                "surface": surface,
-                "player_a": player_a,
-                "player_b": player_b,
-                "target_scope": target_scope,
-                "market": market,
-                "line": line,
-                "prob": prob,
-                "odds": odds,
-                "stake": stake,
-                "fair_odds": fair_odds,
-                "ev_pct": ev_pct,
-                "note": note,
-            }
-        )
-        st.success("Zapisano wpis do results_log.csv")
+    if st.button("Dodaj do kuponu", type="primary"):
+        coupon = st.session_state.setdefault("coupon", [])
+        entry = {
+            "tournament": t_name,
+            "surface": surface,
+            "player_a": player_a,
+            "player_b": player_b,
+            "target_scope": target_scope,
+            "market": market,
+            "line": line,
+            "prob": prob,
+            "odds": odds,
+            "fair_odds": fair_odds,
+            "ev_pct": ev_pct,
+        }
+        coupon.append(entry)
+        append_result_log(entry)
+        st.success("Dodano do kuponu")
+        st.rerun()
 
 
 def main() -> None:
@@ -522,23 +538,28 @@ def main() -> None:
     daily_df = load_daily_matches()
 
     selected_row, window, _h2h_surface_only, parsed_pairs = render_sidebar(reg_df, daily_df)
+    coupon_count = len(st.session_state.get("coupon", []))
 
     if selected_row is not None:
-        render_tournament_overview(selected_row, profiles_df, hist_df)
+        t_name = str(selected_row["tournament"])
+        t_surface = str(selected_row["surface"])
+        t_start = str(selected_row["typical_start"])
+        st.subheader(f"{t_name} — {t_surface} (start ok. {t_start})")
+
+        tab_spec, tab_hist, tab_coupon = st.tabs(
+            ["Specyfikacja kortu", "Historia turnieju", "Kupon"]
+        )
+        with tab_spec:
+            render_tournament_spec(selected_row, profiles_df, hist_df)
+        with tab_hist:
+            render_tournament_history(selected_row, hist_df)
+        with tab_coupon:
+            render_coupon_badge(coupon_count)
+            render_coupon_tab()
+
         st.markdown("---")
 
     render_match_and_ev(selected_row, hist_df, window, parsed_pairs)
-
-    with st.expander("Dane, źródła i import bazy", expanded=False):
-        st.write(
-            {
-                "registry_rows": len(reg_df),
-                "profile_rows": len(profiles_df),
-                "history_matches": len(hist_df),
-                "daily_matches_rows": len(daily_df),
-                "db_exists": DB_PATH.exists(),
-            }
-        )
 
 
 if __name__ == "__main__":
