@@ -184,6 +184,7 @@ def append_result_log(row: dict[str, Any]) -> None:
         "surface",
         "player_a",
         "player_b",
+        "target_scope",
         "market",
         "line",
         "prob",
@@ -424,15 +425,15 @@ def render_match_and_ev(
     st.markdown("### Mecz dnia")
 
     pair_labels = [f"{a} vs {b}" for a, b in parsed_pairs]
-    default_a, default_b = ("", "")
+    player_a, player_b = ("", "")
     if pair_labels:
-        chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", ["(wpisz ręcznie)"] + pair_labels)
-        if chosen_pair != "(wpisz ręcznie)":
-            default_a, default_b = parsed_pairs[pair_labels.index(chosen_pair)]
+        chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", pair_labels, index=0)
+        player_a, player_b = parsed_pairs[pair_labels.index(chosen_pair)]
 
-    col_p1, col_p2 = st.columns(2)
-    player_a = col_p1.text_input("Zawodniczka 1", value=default_a)
-    player_b = col_p2.text_input("Zawodniczka 2", value=default_b)
+    with st.expander("Ręczna korekta nazwisk (opcjonalnie)", expanded=not bool(pair_labels)):
+        col_p1, col_p2 = st.columns(2)
+        player_a = col_p1.text_input("Zawodniczka 1 (nadpisanie)", value=player_a)
+        player_b = col_p2.text_input("Zawodniczka 2 (nadpisanie)", value=player_b)
 
     surface = str(selected_row["surface"]) if selected_row is not None else "Hard"
     t_name = str(selected_row["tournament"]) if selected_row is not None else ""
@@ -449,6 +450,31 @@ def render_match_and_ev(
 
     st.markdown("### Liczenie Fair Odds i EV%")
     market = st.radio("Rynek do wyceny", ["Asy", "Podwójne błędy (DF)"], horizontal=True)
+
+    label_p1 = player_a or "Zawodniczka 1"
+    label_p2 = player_b or "Zawodniczka 2"
+    target_options = [
+        f"Zawodniczka 1 ({label_p1})",
+        f"Zawodniczka 2 ({label_p2})",
+        "Suma meczu (P1 + P2)",
+    ]
+    target_scope = st.selectbox("Dla kogo liczymy", target_options, index=0)
+
+    metric_key = "avg_aces" if market == "Asy" else "avg_df"
+    a_val = stats_a.get(metric_key)
+    b_val = stats_b.get(metric_key)
+    if target_scope.startswith("Zawodniczka 1"):
+        ref_val = a_val
+    elif target_scope.startswith("Zawodniczka 2"):
+        ref_val = b_val
+    else:
+        ref_val = (
+            round(float(a_val) + float(b_val), 2)
+            if a_val is not None and b_val is not None
+            else None
+        )
+    if ref_val is not None:
+        st.caption(f"Średnia referencyjna ({market}, ostatnie {window} na {surface}): **{ref_val:.2f}**")
 
     c1, c2, c3, c4 = st.columns(4)
     line = c1.number_input("Linia (over)", min_value=0.5, max_value=50.0, value=6.5, step=0.5)
@@ -473,6 +499,7 @@ def render_match_and_ev(
                 "surface": surface,
                 "player_a": player_a,
                 "player_b": player_b,
+                "target_scope": target_scope,
                 "market": market,
                 "line": line,
                 "prob": prob,
