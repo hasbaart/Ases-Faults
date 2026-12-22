@@ -1,510 +1,444 @@
 from __future__ import annotations
 
 import csv
-import math
-import sqlite3
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import streamlit as st
 
-ROOT_DIR = Path(__file__).resolve().parent
-DATA_DIR = ROOT_DIR / "data"
-WTA_DIR = DATA_DIR / "wta"
-DB_PATH = DATA_DIR / "ases_faults.db"
-PROFILES_PATH = DATA_DIR / "tournaments_profile.csv"
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = ROOT / "data"
+REG_PATH = DATA_DIR / "tournaments_registry.csv"
+PROFILE_PATH = DATA_DIR / "tournaments_profile.csv"
 DAILY_MATCHES_PATH = DATA_DIR / "daily_matches.csv"
-RESULTS_LOG_PATH = DATA_DIR / "results_log.csv"
+WTA_DIR = DATA_DIR / "wta"
+DB_PATH = ROOT / "ases_faults.db"
+RESULTS_LOG_PATH = ROOT / "results_log.csv"
 
-st.set_page_config(page_title="Ases-Faults WTA", layout="wide")
-
-try:
-    import db as repo_db  # type: ignore
-except Exception:
-    repo_db = None
-
-
-# ---------------------------------------------------------------------------
-# Profile turniejowe i lista dzisiejszych meczów
-# ---------------------------------------------------------------------------
-@st.cache_data(show_spinner=False)
-def load_tournament_profiles(path: Path = PROFILES_PATH) -> list[dict[str, str]]:
-    if not path.exists():
-        return []
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
-        return [dict(row) for row in csv.DictReader(f)]
+st.set_page_config(
+    page_title="Ases-Faults — WTA Analytics",
+    layout="wide",
+)
 
 
-@st.cache_data(show_spinner=False)
-def load_daily_matches(path: Path = DAILY_MATCHES_PATH) -> list[dict[str, str]]:
-    if not path.exists():
-        return []
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
-        rows = [dict(row) for row in csv.DictReader(f)]
-    cleaned: list[dict[str, str]] = []
-    for r in rows:
-        p1 = (r.get("player_a") or r.get("p1") or "").strip()
-        p2 = (r.get("player_b") or r.get("p2") or "").strip()
-        if p1 and p2:
-            cleaned.append(
-                {
-                    "tournament": (r.get("tournament") or "").strip(),
-                    "surface": (r.get("surface") or "").strip(),
-                    "year": (r.get("year") or "").strip(),
-                    "round": (r.get("round") or "").strip(),
-                    "player_a": p1,
-                    "player_b": p2,
-                }
-            )
-    return cleaned
+def _norm_name(name: str) -> str:
+    s = str(name or "").lower().strip()
+    for ch in ("'", "’", "-", "_", ".", ","):
+        s = s.replace(ch, " ")
+    return " ".join(s.split())
 
 
-def parse_pasted_matches(raw_text: str, default_tourney: str, default_surface: str, default_year: str) -> list[dict[str, str]]:
-    matches: list[dict[str, str]] = []
-    for line in raw_text.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        sep = " vs " if " vs " in s else (" - " if " - " in s else None)
-        if not sep:
-            continue
-        a, b = [part.strip() for part in s.split(sep, 1)]
-        if a and b:
-            matches.append(
-                {
-                    "tournament": default_tourney,
-                    "surface": default_surface,
-                    "year": default_year,
-                    "round": "",
-                    "player_a": a,
-                    "player_b": b,
-                }
-            )
-    return matches
-
-
-def find_tournament_profile(
-    profiles: list[dict[str, str]],
-    tourney_name: str,
-    year: str = "",
-) -> dict[str, str] | None:
-    target = tourney_name.strip().lower()
-    yr = year.strip()
-    if not target:
-        return None
-
-    if yr:
-        for row in profiles:
-            if (row.get("tournament") or "").strip().lower() == target and (row.get("year") or "").strip() == yr:
-                return row
-
-    matches = [r for r in profiles if (r.get("tournament") or "").strip().lower() == target]
-    if not matches:
-        return None
-    matches.sort(key=lambda r: (r.get("year") or ""), reverse=True)
-    return matches[0]
-
-
-def render_court_banner(
-    tourney_name: str,
-    surface: str,
-    year: str,
-    profiles: list[dict[str, str]],
-) -> None:
-    profile = find_tournament_profile(profiles, tourney_name, year)
-    st.subheader(f"{tourney_name} — {surface or 'Unknown'} ({year or '—'})")
-
-    if not profile:
-        st.caption("Brak profilu turniejowego w `data/tournaments_profile.csv` dla wybranego turnieju.")
-        return
-
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Mecze (baza)", profile.get("matches_n") or "—")
-    c2.metric("Śr. asów / mecz", profile.get("avg_aces_match") or "—")
-    c3.metric("Śr. DF / mecz", profile.get("avg_df_match") or "—")
-    c4.metric("Ace % ref", profile.get("ace_pct_ref") or "—")
-    c5.metric("Speed idx ref", profile.get("speed_idx_ref") or "—")
-    c6.metric("Tag kortu", profile.get("court_tag") or "—")
-
-
-# ---------------------------------------------------------------------------
-# SQLite / H2H
-# ---------------------------------------------------------------------------
-def _get_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def list_players_from_db(db_path: Path = DB_PATH) -> list[str]:
-    if repo_db is not None and hasattr(repo_db, "list_players"):
-        try:
-            players = repo_db.list_players(db_path)
-            if players:
-                return list(players)
-        except Exception:
-            pass
-
-    if not db_path.exists():
-        return []
-    conn = sqlite3.connect(db_path)
+def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "player_match_stats" not in tables:
-            return []
-        rows = conn.execute(
-            "SELECT DISTINCT player_name FROM player_match_stats WHERE player_name IS NOT NULL ORDER BY player_name"
-        ).fetchall()
-        return [r[0] for r in rows if r[0]]
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+@st.cache_data(ttl=3600)
+def load_registry() -> pd.DataFrame:
+    if not REG_PATH.exists():
+        return pd.DataFrame()
+    df = pd.read_csv(REG_PATH)
+    if df.empty:
+        return df
+    df["tournament"] = df["tournament"].astype(str).str.strip()
+    df["surface"] = df["surface"].fillna("Hard").astype(str).str.strip()
+    df["typical_start"] = df["typical_start"].fillna("99-99").astype(str).str.strip()
+    df["sort_key"] = df["typical_start"]
+    # United Cup (12-27) traktujemy jako otwarcie nowego sezonu
+    df.loc[df["sort_key"] == "12-27", "sort_key"] = "00-00"
+    df["norm_name"] = df["tournament"].apply(_norm_name)
+    return df.sort_values(["sort_key", "tournament"]).reset_index(drop=True)
+
+
+@st.cache_data(ttl=3600)
+def load_profiles() -> pd.DataFrame:
+    if not PROFILE_PATH.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(PROFILE_PATH)
     except Exception:
-        return []
-    finally:
-        conn.close()
+        return pd.DataFrame()
+    if df.empty or "tournament" not in df.columns:
+        return pd.DataFrame()
+    df["norm_name"] = df["tournament"].astype(str).apply(_norm_name)
+    return df
 
 
-def fetch_player_recent_stats(
+@st.cache_data(ttl=3600)
+def load_wta_history(years: tuple[int, ...] = (2024, 2025, 2026)) -> pd.DataFrame:
+    frames: list[pd.DataFrame] = []
+    if WTA_DIR.exists():
+        for y in years:
+            p = WTA_DIR / f"wta_matches_{y}.csv"
+            if p.exists():
+                tmp = pd.read_csv(p, low_memory=False)
+                tmp["season_year"] = y
+                frames.append(tmp)
+    if not frames:
+        return pd.DataFrame()
+    hist = pd.concat(frames, ignore_index=True)
+    if "tourney_name" in hist.columns:
+        hist["norm_name"] = hist["tourney_name"].fillna("").apply(_norm_name)
+    else:
+        hist["norm_name"] = ""
+    return hist
+
+
+@st.cache_data(ttl=600)
+def load_daily_matches() -> pd.DataFrame:
+    if not DAILY_MATCHES_PATH.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(DAILY_MATCHES_PATH)
+    except Exception:
+        return pd.DataFrame()
+    return df
+
+
+def get_tournament_matches(
+    hist_df: pd.DataFrame,
+    tourney_name: str,
+    year: int | None = None,
+) -> pd.DataFrame:
+    if hist_df.empty or not tourney_name:
+        return pd.DataFrame()
+    key = _norm_name(tourney_name)
+    sub = hist_df[hist_df["norm_name"].str.contains(key, na=False, regex=False)].copy()
+    if year is not None and not sub.empty and "season_year" in sub.columns:
+        sub = sub[sub["season_year"] == year].copy()
+    return sub
+
+
+def compute_player_stats_from_history(
+    hist_df: pd.DataFrame,
     player_name: str,
-    metric: str = "aces",
-    surface: str | None = None,
-    limit: int = 10,
-    db_path: Path = DB_PATH,
-) -> list[dict[str, Any]]:
-    if repo_db is not None:
-        for fn_name in ("fetch_player_recent_stats", "get_player_stats"):
-            fn = getattr(repo_db, fn_name, None)
-            if callable(fn):
-                try:
-                    res = fn(player_name, metric=metric, surface=surface, limit=limit)
-                    if isinstance(res, list):
-                        return res
-                except Exception:
-                    pass
+    surface: str = "",
+    window: int = 10,
+) -> dict[str, Any]:
+    target = _norm_name(player_name)
+    if hist_df.empty or not target:
+        return {"matches": 0, "avg_aces": None, "avg_df": None}
 
-    if not db_path.exists() or not player_name:
-        return []
+    w_col = "winner_name" if "winner_name" in hist_df.columns else None
+    l_col = "loser_name" if "loser_name" in hist_df.columns else None
+    if not w_col or not l_col:
+        return {"matches": 0, "avg_aces": None, "avg_df": None}
 
-    conn = sqlite3.connect(db_path)
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "player_match_stats" not in tables:
-            return []
-        cols = _get_table_columns(conn, "player_match_stats")
-        if not {"player_name", "value"}.issubset(cols):
-            return []
+    df = hist_df.copy()
+    if surface and "surface" in df.columns:
+        surf_sub = df[df["surface"].astype(str).str.lower() == surface.lower()]
+        if not surf_sub.empty:
+            df = surf_sub
 
-        sql = "SELECT * FROM player_match_stats WHERE LOWER(player_name) = LOWER(?)"
-        params: list[Any] = [player_name.strip()]
-        if "metric" in cols and metric:
-            sql += " AND LOWER(metric) = LOWER(?)"
-            params.append(metric.strip())
-        if "surface" in cols and surface and surface != "ALL":
-            sql += " AND LOWER(surface) = LOWER(?)"
-            params.append(surface.strip())
-        order_col = "match_date" if "match_date" in cols else "rowid"
-        sql += f" ORDER BY {order_col} DESC LIMIT ?"
-        params.append(int(limit))
+    w_mask = df[w_col].fillna("").apply(_norm_name) == target
+    l_mask = df[l_col].fillna("").apply(_norm_name) == target
 
-        rows = conn.execute(sql, params).fetchall()
-        headers = [d[0] for d in conn.description]
-        return [dict(zip(headers, r)) for r in rows]
-    except Exception:
-        return []
-    finally:
-        conn.close()
-
-
-def fetch_head_to_head_series(
-    player_a: str,
-    player_b: str,
-    metric: str = "aces",
-    surface: str | None = None,
-    limit: int = 20,
-    db_path: Path = DB_PATH,
-) -> list[dict[str, Any]]:
-    if not db_path.exists() or not player_a or not player_b or player_a.strip().lower() == player_b.strip().lower():
-        return []
-
-    if repo_db is not None:
-        for fn_name in ("fetch_head_to_head_series", "get_h2h_series"):
-            fn = getattr(repo_db, fn_name, None)
-            if callable(fn):
-                try:
-                    res = fn(player_a, player_b, metric=metric, surface=surface, limit=limit)
-                    if isinstance(res, list) and res:
-                        return res
-                except Exception:
-                    pass
-
-    conn = sqlite3.connect(db_path)
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "player_match_stats" not in tables:
-            return []
-        cols = _get_table_columns(conn, "player_match_stats")
-        if not {"match_id", "player_name", "metric", "value"}.issubset(cols):
-            return []
-
-        has_surface = "surface" in cols
-        has_tourney = "tourney_name" in cols
-        has_date = "match_date" in cols
-
-        sql = f"""
-            SELECT
-                a.match_id,
-                {('COALESCE(a.match_date, b.match_date, "")' if has_date else '""')} AS match_date,
-                {('COALESCE(a.tourney_name, b.tourney_name, "")' if has_tourney else '""')} AS tourney_name,
-                {('COALESCE(a.surface, b.surface, "Unknown")' if has_surface else '"Unknown"')} AS surface,
-                a.value AS val_a,
-                b.value AS val_b
-            FROM player_match_stats a
-            JOIN player_match_stats b
-              ON a.match_id = b.match_id
-             AND LOWER(a.metric) = LOWER(b.metric)
-            WHERE LOWER(a.player_name) = LOWER(?)
-              AND LOWER(b.player_name) = LOWER(?)
-              AND LOWER(a.metric) = LOWER(?)
-        """
-        params: list[Any] = [player_a.strip(), player_b.strip(), metric.strip()]
-        if has_surface and surface and surface != "ALL":
-            sql += " AND LOWER(COALESCE(a.surface, b.surface, '')) = LOWER(?)"
-            params.append(surface.strip())
-        sql += f" ORDER BY {('match_date DESC, a.match_id DESC' if has_date else 'a.match_id DESC')} LIMIT ?"
-        params.append(int(limit))
-
-        rows = conn.execute(sql, params).fetchall()
-        out: list[dict[str, Any]] = []
-        for match_id, m_date, tourney, surf, val_a, val_b in rows:
-            try:
-                fa = float(val_a)
-                fb = float(val_b)
-            except (TypeError, ValueError):
-                continue
-            out.append(
-                {
-                    "match_id": match_id,
-                    "match_date": m_date or "",
-                    "tourney_name": tourney or "",
-                    "surface": surf or "Unknown",
-                    "val_a": fa,
-                    "val_b": fb,
-                    "match_total": fa + fb,
-                }
+    rows: list[tuple[float | None, float | None]] = []
+    for _, r in df[w_mask | l_mask].iterrows():
+        is_w = _norm_name(r.get(w_col, "")) == target
+        ace_val = r.get("w_ace" if is_w else "l_ace")
+        df_val = r.get("w_df" if is_w else "l_df")
+        rows.append(
+            (
+                float(ace_val) if pd.notna(ace_val) else None,
+                float(df_val) if pd.notna(df_val) else None,
             )
-        return out
-    except Exception:
-        return []
-    finally:
-        conn.close()
-
-
-def safe_avg(rows: list[dict[str, Any]], field: str = "value") -> float | None:
-    vals: list[float] = []
-    for r in rows:
-        raw = r.get(field)
-        try:
-            if raw is not None and str(raw).strip() != "":
-                vals.append(float(raw))
-        except ValueError:
-            continue
-    return (sum(vals) / len(vals)) if vals else None
-
-
-def empirical_over_prob(totals: list[float], line: float) -> float | None:
-    if not totals:
-        return None
-    return sum(1 for x in totals if x > line) / len(totals)
-
-
-def blend_probabilities(recent_p: float, h2h_p: float | None, h2h_n: int) -> float:
-    if h2h_p is None or h2h_n <= 0:
-        return recent_p
-    h2h_weight = min(0.35, 0.12 * math.log1p(h2h_n))
-    return (1.0 - h2h_weight) * recent_p + h2h_weight * h2h_p
-
-
-def log_result(entry: dict[str, Any], path: Path = RESULTS_LOG_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = ["match", "market", "line", "odds", "fair_odds", "ev_pct", "stake_u", "note"]
-    exists = path.exists()
-    with path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not exists:
-            writer.writeheader()
-        writer.writerow({k: entry.get(k, "") for k in fieldnames})
-
-
-# ---------------------------------------------------------------------------
-# UI główne: Turniej -> Rozwijana lista meczów -> Statystyki -> EV na dole
-# ---------------------------------------------------------------------------
-def main() -> None:
-    st.title("Ases-Faults — WTA Analytics")
-
-    profiles = load_tournament_profiles()
-    tourney_options = sorted(
-        {
-            (r.get("tournament", "").strip(), r.get("surface", "Hard").strip(), r.get("year", "").strip())
-            for r in profiles
-            if r.get("tournament")
-        }
-    )
-
-    with st.sidebar:
-        st.header("Turniej i filtry")
-        if tourney_options:
-            labels = [f"{t} ({s}, {y})" for t, s, y in tourney_options]
-            idx = st.selectbox("Turniej", range(len(labels)), format_func=lambda i: labels[i])
-            tourney_name, surface, year = tourney_options[idx]
-        else:
-            tourney_name = st.text_input("Turniej", value="Brisbane International")
-            surface = st.selectbox("Nawierzchnia", ["Hard", "Clay", "Grass", "Carpet"])
-            year = st.text_input("Rok", value="2026")
-
-        window_n = st.slider("Okno ostatnich meczów", min_value=3, max_value=25, value=10)
-        h2h_surface_only = st.checkbox("H2H tylko na tej nawierzchni", value=False)
-
-        st.divider()
-        st.caption("Szybka wklejka dzisiejszych meczów (po 1 w linii: A vs B)")
-        pasted = st.text_area(
-            "Lista na dziś",
-            placeholder="Iga Swiatek vs Elena Rybakina\nCoco Gauff vs Aryna Sabalenka",
-            height=110,
         )
 
-    render_court_banner(tourney_name, surface, year, profiles)
+    if not rows:
+        return {"matches": 0, "avg_aces": None, "avg_df": None}
 
-    # 1. Rozwijana lista dzisiejszych meczów
-    daily_matches = load_daily_matches()
-    if pasted.strip():
-        daily_matches = parse_pasted_matches(pasted, tourney_name, surface, year)
+    recent = rows[-window:]
+    aces = [a for a, _ in recent if a is not None]
+    dfs = [d for _, d in recent if d is not None]
+    return {
+        "matches": len(recent),
+        "avg_aces": round(sum(aces) / len(aces), 2) if aces else None,
+        "avg_df": round(sum(dfs) / len(dfs), 2) if dfs else None,
+    }
 
-    db_players = list_players_from_db()
 
-    st.markdown("### Mecz dnia")
-    if daily_matches:
-        match_labels = [
-            f"{m['player_a']} vs {m['player_b']}" + (f" ({m['round']})" if m.get("round") else "")
-            for m in daily_matches
-        ]
-        m_idx = st.selectbox("Wybierz mecz z drabinki", range(len(match_labels)), format_func=lambda i: match_labels[i])
-        selected_match = daily_matches[m_idx]
-        p1, p2 = selected_match["player_a"], selected_match["player_b"]
-        if selected_match.get("surface"):
-            surface = selected_match["surface"]
-    else:
-        col_m1, col_m2 = st.columns(2)
-        with col_m1:
-            p1 = (
-                st.selectbox("Zawodniczka 1", db_players, key="match_p1_select")
-                if db_players
-                else st.text_input("Zawodniczka 1", key="match_p1_input")
-            )
-        with col_m2:
-            default_b = 1 if len(db_players) > 1 else 0
-            p2 = (
-                st.selectbox("Zawodniczka 2", db_players, index=default_b, key="match_p2_select")
-                if db_players
-                else st.text_input("Zawodniczka 2", key="match_p2_input")
-            )
+def parse_pasted_matches(raw_text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for line in (raw_text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        sep = " vs " if " vs " in line.lower() else (" - " if " - " in line else None)
+        if sep:
+            idx = line.lower().find(sep.lower())
+            p1 = line[:idx].strip()
+            p2 = line[idx + len(sep) :].strip()
+            if p1 and p2:
+                pairs.append((p1, p2))
+    return pairs
 
-    if p1 and p2 and p1.strip().lower() == p2.strip().lower():
-        st.warning("W tym meczu widnieje ta sama zawodniczka po obu stronach.")
 
-    # 2. Statystyki meczu: średnia asów, DF, forma i H2H
-    aces_a = fetch_player_recent_stats(p1, metric="aces", surface=surface, limit=window_n)
-    aces_b = fetch_player_recent_stats(p2, metric="aces", surface=surface, limit=window_n)
-    df_a = fetch_player_recent_stats(p1, metric="df", surface=surface, limit=window_n)
-    df_b = fetch_player_recent_stats(p2, metric="df", surface=surface, limit=window_n)
-
-    avg_aces_a, avg_aces_b = safe_avg(aces_a), safe_avg(aces_b)
-    avg_df_a, avg_df_b = safe_avg(df_a), safe_avg(df_b)
-
-    st.markdown(f"### Statystyki meczu (ostatnie {window_n} na {surface})")
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric(f"Asy — {p1 or 'P1'}", f"{avg_aces_a:.2f}" if avg_aces_a is not None else "—")
-    s2.metric(f"Asy — {p2 or 'P2'}", f"{avg_aces_b:.2f}" if avg_aces_b is not None else "—")
-    s3.metric(f"DF — {p1 or 'P1'}", f"{avg_df_a:.2f}" if avg_df_a is not None else "—")
-    s4.metric(f"DF — {p2 or 'P2'}", f"{avg_df_b:.2f}" if avg_df_b is not None else "—")
-
-    sum_aces = (avg_aces_a + avg_aces_b) if (avg_aces_a is not None and avg_aces_b is not None) else None
-    sum_df = (avg_df_a + avg_df_b) if (avg_df_a is not None and avg_df_b is not None) else None
-
-    h2h_surf = surface if h2h_surface_only else "ALL"
-    h2h_aces = fetch_head_to_head_series(p1, p2, metric="aces", surface=h2h_surf, limit=20)
-    h2h_df = fetch_head_to_head_series(p1, p2, metric="df", surface=h2h_surf, limit=20)
-    h2h_aces_avg = safe_avg(h2h_aces, "match_total")
-    h2h_df_avg = safe_avg(h2h_df, "match_total")
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Suma śr. asów (mecz)", f"{sum_aces:.2f}" if sum_aces is not None else "—")
-    k2.metric("Suma śr. DF (mecz)", f"{sum_df:.2f}" if sum_df is not None else "—")
-    k3.metric(f"H2H asy / mecz ({len(h2h_aces)})", f"{h2h_aces_avg:.2f}" if h2h_aces_avg is not None else "—")
-    k4.metric(f"H2H DF / mecz ({len(h2h_df)})", f"{h2h_df_avg:.2f}" if h2h_df_avg is not None else "—")
-
-    if h2h_aces:
-        with st.expander(f"Historia H2H — asy ({h2h_surf})"):
-            st.dataframe(h2h_aces, width="stretch")
-
-    # 3. Dopiero na dole: liczenie EV i logowanie kuponu
-    st.divider()
-    st.markdown("### Liczenie Fair Odds i EV%")
-
-    market = st.radio("Rynek do wyceny", ["aces", "df"], horizontal=True, format_func=lambda m: "Asy" if m == "aces" else "Podwójne błędy (DF)")
-    line_val = st.number_input("Linia (over)", min_value=0.5, max_value=40.0, value=6.5 if market == "aces" else 5.5, step=0.5)
-
-    active_a = aces_a if market == "aces" else df_a
-    active_b = aces_b if market == "aces" else df_b
-    active_h2h = h2h_aces if market == "aces" else h2h_df
-
-    comb_totals = [
-        float(a["value"]) + float(b["value"])
-        for a, b in zip(active_a, active_b)
-        if a.get("value") is not None and b.get("value") is not None
+def append_result_log(row: dict[str, Any]) -> None:
+    fieldnames = [
+        "tournament",
+        "surface",
+        "player_a",
+        "player_b",
+        "market",
+        "line",
+        "prob",
+        "odds",
+        "stake",
+        "fair_odds",
+        "ev_pct",
+        "note",
     ]
-    emp_recent = empirical_over_prob(comb_totals, line_val)
-    emp_h2h = empirical_over_prob([float(r["match_total"]) for r in active_h2h], line_val)
-    blended_p = blend_probabilities(
-        emp_recent if emp_recent is not None else 0.55,
-        emp_h2h,
-        len(active_h2h),
+    file_exists = RESULTS_LOG_PATH.exists()
+    with RESULTS_LOG_PATH.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def render_sidebar(
+    reg_df: pd.DataFrame,
+    daily_df: pd.DataFrame,
+) -> tuple[pd.Series | None, int, bool, list[tuple[str, str]]]:
+    st.sidebar.header("Turniej i filtry")
+
+    selected_row: pd.Series | None = None
+    if not reg_df.empty:
+        options = [
+            f"{r['typical_start']} | {r['tournament']} ({r['surface']})"
+            for _, r in reg_df.iterrows()
+        ]
+        selected_label = st.sidebar.selectbox("Turniej (kalendarzowo)", options, index=0)
+        selected_row = reg_df.iloc[options.index(selected_label)]
+    else:
+        st.sidebar.warning("Brak pliku data/tournaments_registry.csv")
+
+    window = st.sidebar.slider("Okno ostatnich meczów", min_value=3, max_value=25, value=10)
+    h2h_surface_only = st.sidebar.checkbox("H2H tylko na tej nawierzchni", value=False)
+
+    st.sidebar.markdown("---")
+    st.sidebar.caption("Szybka wklejka dzisiejszych meczów (po 1 w linii: A vs B)")
+    default_paste = ""
+    if not daily_df.empty and {"player_a", "player_b"}.issubset(daily_df.columns):
+        default_paste = "\n".join(
+            f"{r['player_a']} vs {r['player_b']}"
+            for _, r in daily_df.iterrows()
+            if pd.notna(r.get("player_a")) and pd.notna(r.get("player_b"))
+        )
+    raw_matches = st.sidebar.text_area(
+        "Lista na dziś",
+        value=default_paste or "Iga Swiatek vs Elena Rybakina\nCoco Gauff vs Aryna Sabalenka",
+        height=120,
     )
+    parsed_pairs = parse_pasted_matches(raw_matches)
+
+    return selected_row, window, h2h_surface_only, parsed_pairs
+
+
+def render_tournament_overview(
+    selected_row: pd.Series,
+    profiles_df: pd.DataFrame,
+    hist_df: pd.DataFrame,
+) -> None:
+    t_name = str(selected_row["tournament"])
+    t_surface = str(selected_row["surface"])
+    t_start = str(selected_row["typical_start"])
+
+    st.subheader(f"{t_name} — {t_surface} (start ok. {t_start})")
 
     c1, c2, c3, c4 = st.columns(4)
-    prob = c1.number_input("P(trafienia) do EV", min_value=0.01, max_value=0.99, value=round(max(0.01, min(0.99, blended_p)), 2), step=0.01)
-    book_odds = c2.number_input("Kurs bukmachera", min_value=1.01, max_value=50.0, value=1.90, step=0.01)
-    stake_u = c3.number_input("Stawka (u)", min_value=0.0, max_value=100.0, value=1.0, step=0.25)
-    note = c4.text_input("Notatka", placeholder="np. szybki kort, H2H")
+    c1.metric("Speed Index", str(selected_row.get("speed_index", "—")))
+    c2.metric("Indoor", str(selected_row.get("indoor", "—")))
+    c3.metric("Wysokość (m)", str(selected_row.get("altitude_m", "—")))
+    c4.metric("Piłki", str(selected_row.get("balls", "—")))
 
-    fair_odds = 1.0 / prob
-    ev_pct = (prob * book_odds - 1.0) * 100.0
+    notes = selected_row.get("notes")
+    if pd.notna(notes) and str(notes).strip():
+        st.caption(f"Charakterystyka kortu: {notes}")
 
-    e1, e2, e3 = st.columns(3)
-    e1.metric("Fair Odds", f"{fair_odds:.2f}")
-    e2.metric("EV%", f"{ev_pct:+.2f}%")
-    e3.metric("Decyzja", "GRAĆ (+EV)" if ev_pct > 0 else "PASS / SKIP")
+    if not profiles_df.empty:
+        key = _norm_name(t_name)
+        prof_sub = profiles_df[profiles_df["norm_name"].str.contains(key, na=False, regex=False)]
+        if not prof_sub.empty:
+            pm = prof_sub.iloc[-1]
+            p1, p2, p3, p4 = st.columns(4)
+            p1.metric("Mecze (baza)", str(pm.get("matches_n", pm.get("matches", "—"))))
+            p2.metric("Śr. asów / mecz", str(pm.get("avg_aces_match", "—")))
+            p3.metric("Śr. DF / mecz", str(pm.get("avg_df_match", "—")))
+            p4.metric("Court tag", str(pm.get("court_tag", "—")))
+
+    with st.expander("Poprzednie wyniki i drabinka (archiwum WTA)", expanded=False):
+        t_all = get_tournament_matches(hist_df, t_name)
+        if t_all.empty:
+            st.info("Brak historycznych meczów tego turnieju w data/wta/wta_matches_*.csv.")
+            return
+
+        avail_years = sorted(t_all["season_year"].dropna().unique().tolist(), reverse=True)
+        chosen_year = st.selectbox("Sezon archiwalny", avail_years, key=f"year_{t_name}")
+        t_year = get_tournament_matches(hist_df, t_name, year=int(chosen_year))
+
+        if t_year.empty:
+            st.info(f"Brak meczów dla {t_name} w sezonie {chosen_year}.")
+            return
+
+        round_order = {
+            "F": 1,
+            "SF": 2,
+            "QF": 3,
+            "R16": 4,
+            "R32": 5,
+            "R64": 6,
+            "R128": 7,
+            "RR": 8,
+            "BR": 9,
+        }
+        t_year = t_year.copy()
+        t_year["r_ord"] = t_year.get("round", "").map(round_order).fillna(99)
+        sort_cols = ["r_ord"] + (["match_num"] if "match_num" in t_year.columns else [])
+        t_year = t_year.sort_values(sort_cols, ascending=True)
+
+        finals = t_year[t_year.get("round", "") == "F"] if "round" in t_year.columns else pd.DataFrame()
+        if not finals.empty:
+            f_row = finals.iloc[0]
+            st.success(
+                f"Finał {chosen_year}: **{f_row.get('winner_name', '—')}** pokonała "
+                f"**{f_row.get('loser_name', '—')}** ({f_row.get('score', '')})"
+            )
+
+        tab_bracket, tab_table = st.tabs(["Drabinka (wg rund)", "Pełna tabela wyników"])
+        with tab_bracket:
+            rounds = t_year["round"].dropna().unique().tolist() if "round" in t_year.columns else []
+            for rnd in rounds:
+                rnd_df = t_year[t_year["round"] == rnd]
+                with st.expander(f"Runda: {rnd} ({len(rnd_df)} meczów)", expanded=(rnd in ("F", "SF"))):
+                    for _, m in rnd_df.iterrows():
+                        w_ace = m.get("w_ace")
+                        l_ace = m.get("l_ace")
+                        w_df = m.get("w_df")
+                        l_df = m.get("l_df")
+                        stats_txt = ""
+                        if pd.notna(w_ace) and pd.notna(l_ace):
+                            stats_txt = (
+                                f" | Asy: {int(_safe_float(w_ace))}–{int(_safe_float(l_ace))}, "
+                                f"DF: {int(_safe_float(w_df))}–{int(_safe_float(l_df))}"
+                            )
+                        st.write(
+                            f"**{m.get('winner_name', '—')}** def. {m.get('loser_name', '—')} — "
+                            f"`{m.get('score', '')}`{stats_txt}"
+                        )
+
+        with tab_table:
+            cols = [
+                c
+                for c in ["round", "winner_name", "loser_name", "score", "w_ace", "l_ace", "w_df", "l_df", "minutes"]
+                if c in t_year.columns
+            ]
+            st.dataframe(t_year[cols].reset_index(drop=True), use_container_width=True)
+
+
+def render_match_and_ev(
+    selected_row: pd.Series | None,
+    hist_df: pd.DataFrame,
+    window: int,
+    parsed_pairs: list[tuple[str, str]],
+) -> None:
+    st.markdown("### Mecz dnia")
+
+    pair_labels = [f"{a} vs {b}" for a, b in parsed_pairs]
+    default_a, default_b = ("", "")
+    if pair_labels:
+        chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", ["(wpisz ręcznie)"] + pair_labels)
+        if chosen_pair != "(wpisz ręcznie)":
+            default_a, default_b = parsed_pairs[pair_labels.index(chosen_pair)]
+
+    col_p1, col_p2 = st.columns(2)
+    player_a = col_p1.text_input("Zawodniczka 1", value=default_a)
+    player_b = col_p2.text_input("Zawodniczka 2", value=default_b)
+
+    surface = str(selected_row["surface"]) if selected_row is not None else "Hard"
+    t_name = str(selected_row["tournament"]) if selected_row is not None else ""
+
+    st.markdown(f"### Statystyki meczu (ostatnie {window} na {surface})")
+    stats_a = compute_player_stats_from_history(hist_df, player_a, surface=surface, window=window)
+    stats_b = compute_player_stats_from_history(hist_df, player_b, surface=surface, window=window)
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Asy — P1", "—" if stats_a["avg_aces"] is None else f"{stats_a['avg_aces']:.2f}")
+    s2.metric("Asy — P2", "—" if stats_b["avg_aces"] is None else f"{stats_b['avg_aces']:.2f}")
+    s3.metric("DF — P1", "—" if stats_a["avg_df"] is None else f"{stats_a['avg_df']:.2f}")
+    s4.metric("DF — P2", "—" if stats_b["avg_df"] is None else f"{stats_b['avg_df']:.2f}")
+
+    st.markdown("### Liczenie Fair Odds i EV%")
+    market = st.radio("Rynek do wyceny", ["Asy", "Podwójne błędy (DF)"], horizontal=True)
+
+    c1, c2, c3, c4 = st.columns(4)
+    line = c1.number_input("Linia (over)", min_value=0.5, max_value=50.0, value=6.5, step=0.5)
+    prob = c2.number_input("Prawdopodobieństwo (0-1)", min_value=0.01, max_value=0.99, value=0.55, step=0.01)
+    odds = c3.number_input("Kurs bukmachera", min_value=1.01, max_value=20.0, value=2.00, step=0.05)
+    stake = c4.number_input("Stawka (zł)", min_value=1.0, max_value=100000.0, value=50.0, step=5.0)
+    note = st.text_input("Notatka", placeholder="np. szybki kort, niski ref")
+
+    fair_odds = round(1.0 / prob, 2) if prob > 0 else 0.0
+    ev_pct = round((prob * odds - 1.0) * 100.0, 2)
+    decision = "GRAĆ (+EV)" if ev_pct > 0 else "PAS"
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Fair Odds", f"{fair_odds:.2f}")
+    m2.metric("EV%", f"{ev_pct:+.2f}%")
+    m3.metric("Decyzja", decision)
 
     if st.button("Zapisz do results_log.csv"):
-        log_result(
+        append_result_log(
             {
-                "match": f"{p1} vs {p2} ({tourney_name} {year})",
+                "tournament": t_name,
+                "surface": surface,
+                "player_a": player_a,
+                "player_b": player_b,
                 "market": market,
-                "line": line_val,
-                "odds": book_odds,
-                "fair_odds": round(fair_odds, 2),
-                "ev_pct": round(ev_pct, 2),
-                "stake_u": stake_u,
+                "line": line,
+                "prob": prob,
+                "odds": odds,
+                "stake": stake,
+                "fair_odds": fair_odds,
+                "ev_pct": ev_pct,
                 "note": note,
             }
         )
-        st.success("Zapisano wpis do `data/results_log.csv`.")
+        st.success("Zapisano wpis do results_log.csv")
 
-    with st.expander("Dane, ścieżki i import bazy"):
-        st.write(f"SQLite: `{DB_PATH}` ({DB_PATH.exists()}) | Profile: `{PROFILES_PATH}` ({PROFILES_PATH.exists()}) | Lista dnia: `{DAILY_MATCHES_PATH}` ({DAILY_MATCHES_PATH.exists()})")
-        if repo_db is not None and hasattr(repo_db, "import_wta_csvs"):
-            if st.button("Importuj CSV WTA -> SQLite"):
-                added = repo_db.import_wta_csvs(WTA_DIR, DB_PATH)
-                st.cache_data.clear()
-                st.success(f"Zaimportowano nowych meczów: {added}")
-        if RESULTS_LOG_PATH.exists():
-            with RESULTS_LOG_PATH.open("r", encoding="utf-8", errors="replace", newline="") as f:
-                st.dataframe(list(csv.DictReader(f))[-20:], width="stretch")
+
+def main() -> None:
+    st.title("Ases-Faults — WTA Analytics")
+
+    reg_df = load_registry()
+    profiles_df = load_profiles()
+    hist_df = load_wta_history()
+    daily_df = load_daily_matches()
+
+    selected_row, window, _h2h_surface_only, parsed_pairs = render_sidebar(reg_df, daily_df)
+
+    if selected_row is not None:
+        render_tournament_overview(selected_row, profiles_df, hist_df)
+        st.markdown("---")
+
+    render_match_and_ev(selected_row, hist_df, window, parsed_pairs)
+
+    with st.expander("Dane, źródła i import bazy", expanded=False):
+        st.write(
+            {
+                "registry_rows": len(reg_df),
+                "profile_rows": len(profiles_df),
+                "history_matches": len(hist_df),
+                "daily_matches_rows": len(daily_df),
+                "db_exists": DB_PATH.exists(),
+            }
+        )
 
 
 if __name__ == "__main__":
