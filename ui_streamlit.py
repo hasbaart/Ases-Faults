@@ -253,43 +253,122 @@ def render_tournament_overview(
     t_name = str(selected_row["tournament"])
     t_surface = str(selected_row["surface"])
     t_start = str(selected_row["typical_start"])
+    key = _norm_name(t_name)
 
     st.subheader(f"{t_name} — {t_surface} (start ok. {t_start})")
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Speed Index", str(selected_row.get("speed_index", "—")))
-    c2.metric("Indoor", str(selected_row.get("indoor", "—")))
-    c3.metric("Wysokość (m)", str(selected_row.get("altitude_m", "—")))
-    c4.metric("Piłki", str(selected_row.get("balls", "—")))
+    tab_spec, tab_history = st.tabs(["Specyfikacja kortu", "Historia turnieju"])
 
-    notes = selected_row.get("notes")
-    if pd.notna(notes) and str(notes).strip():
-        st.caption(f"Charakterystyka kortu: {notes}")
+    with tab_spec:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Speed Index", str(selected_row.get("speed_index", "—")))
+        c2.metric("Indoor", str(selected_row.get("indoor", "—")))
+        c3.metric("Wysokość (m)", str(selected_row.get("altitude_m", "—")))
+        c4.metric("Piłki", str(selected_row.get("balls", "—")))
 
-    if not profiles_df.empty:
-        key = _norm_name(t_name)
-        prof_sub = profiles_df[profiles_df["norm_name"].str.contains(key, na=False, regex=False)]
-        if not prof_sub.empty:
-            pm = prof_sub.iloc[-1]
-            p1, p2, p3, p4 = st.columns(4)
-            p1.metric("Mecze (baza)", str(pm.get("matches_n", pm.get("matches", "—"))))
-            p2.metric("Śr. asów / mecz", str(pm.get("avg_aces_match", "—")))
-            p3.metric("Śr. DF / mecz", str(pm.get("avg_df_match", "—")))
-            p4.metric("Court tag", str(pm.get("court_tag", "—")))
+        notes = selected_row.get("notes")
+        if pd.notna(notes) and str(notes).strip():
+            st.caption(f"Kort: {notes}")
 
-    with st.expander("Poprzednie wyniki i drabinka (archiwum WTA)", expanded=False):
+        prof_sub = (
+            profiles_df[profiles_df["norm_name"].str.contains(key, na=False, regex=False)]
+            if not profiles_df.empty
+            else pd.DataFrame()
+        )
         t_all = get_tournament_matches(hist_df, t_name)
-        if t_all.empty:
+
+        avg_aces_hist = None
+        avg_df_hist = None
+        matches_hist = 0
+        if not t_all.empty:
+            matches_hist = len(t_all)
+            if {"w_ace", "l_ace"}.issubset(t_all.columns):
+                tot_a = (
+                    pd.to_numeric(t_all["w_ace"], errors="coerce")
+                    + pd.to_numeric(t_all["l_ace"], errors="coerce")
+                ).dropna()
+                if not tot_a.empty:
+                    avg_aces_hist = round(float(tot_a.mean()), 2)
+            if {"w_df", "l_df"}.issubset(t_all.columns):
+                tot_d = (
+                    pd.to_numeric(t_all["w_df"], errors="coerce")
+                    + pd.to_numeric(t_all["l_df"], errors="coerce")
+                ).dropna()
+                if not tot_d.empty:
+                    avg_df_hist = round(float(tot_d.mean()), 2)
+
+        pm = prof_sub.iloc[-1] if not prof_sub.empty else None
+        prof_aces = pm.get("avg_aces_match") if pm is not None else None
+        prof_df = pm.get("avg_df_match") if pm is not None else None
+        prof_n = pm.get("matches_n", pm.get("matches")) if pm is not None else None
+
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Mecze (archiwum)", str(matches_hist if matches_hist else (prof_n or "—")))
+        s2.metric(
+            "Śr. asów / mecz",
+            f"{_safe_float(prof_aces):.2f}"
+            if pm is not None and pd.notna(prof_aces)
+            else ("—" if avg_aces_hist is None else f"{avg_aces_hist:.2f}"),
+        )
+        s3.metric(
+            "Śr. DF / mecz",
+            f"{_safe_float(prof_df):.2f}"
+            if pm is not None and pd.notna(prof_df)
+            else ("—" if avg_df_hist is None else f"{avg_df_hist:.2f}"),
+        )
+        s4.metric("Court tag", str(pm.get("court_tag", "—")) if pm is not None else "—")
+
+    with tab_history:
+        t_all = get_tournament_matches(hist_df, t_name)
+        if t_all.empty or "season_year" not in t_all.columns:
             st.info("Brak historycznych meczów tego turnieju w data/wta/wta_matches_*.csv.")
             return
 
-        avail_years = sorted(t_all["season_year"].dropna().unique().tolist(), reverse=True)
-        chosen_year = st.selectbox("Sezon archiwalny", avail_years, key=f"year_{t_name}")
-        t_year = get_tournament_matches(hist_df, t_name, year=int(chosen_year))
+        years_desc = sorted(
+            [int(y) for y in t_all["season_year"].dropna().unique().tolist()],
+            reverse=True,
+        )
+        chosen_year = st.selectbox(
+            "Wybierz rok",
+            years_desc,
+            index=0,
+            key=f"hist_year_{key}",
+        )
 
+        t_year = get_tournament_matches(hist_df, t_name, year=chosen_year).copy()
         if t_year.empty:
-            st.info(f"Brak meczów dla {t_name} w sezonie {chosen_year}.")
+            st.info(f"Brak meczów dla {t_name} w {chosen_year}.")
             return
+
+        yr_aces_txt = "—"
+        yr_df_txt = "—"
+        if {"w_ace", "l_ace"}.issubset(t_year.columns):
+            tot_a = (
+                pd.to_numeric(t_year["w_ace"], errors="coerce")
+                + pd.to_numeric(t_year["l_ace"], errors="coerce")
+            ).dropna()
+            if not tot_a.empty:
+                yr_aces_txt = f"{tot_a.mean():.2f}"
+        if {"w_df", "l_df"}.issubset(t_year.columns):
+            tot_d = (
+                pd.to_numeric(t_year["w_df"], errors="coerce")
+                + pd.to_numeric(t_year["l_df"], errors="coerce")
+            ).dropna()
+            if not tot_d.empty:
+                yr_df_txt = f"{tot_d.mean():.2f}"
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Meczów w edycji", str(len(t_year)))
+        k2.metric(f"Śr. asów ({chosen_year})", yr_aces_txt)
+        k3.metric(f"Śr. DF ({chosen_year})", yr_df_txt)
+
+        finals = t_year[t_year.get("round", "") == "F"] if "round" in t_year.columns else pd.DataFrame()
+        if not finals.empty:
+            f_row = finals.iloc[0]
+            st.success(
+                f"Finał {chosen_year}: **{f_row.get('winner_name', '—')}** def. "
+                f"**{f_row.get('loser_name', '—')}** (`{f_row.get('score', '')}`)"
+            )
 
         round_order = {
             "F": 1,
@@ -302,42 +381,32 @@ def render_tournament_overview(
             "RR": 8,
             "BR": 9,
         }
-        t_year = t_year.copy()
         t_year["r_ord"] = t_year.get("round", "").map(round_order).fillna(99)
         sort_cols = ["r_ord"] + (["match_num"] if "match_num" in t_year.columns else [])
         t_year = t_year.sort_values(sort_cols, ascending=True)
 
-        finals = t_year[t_year.get("round", "") == "F"] if "round" in t_year.columns else pd.DataFrame()
-        if not finals.empty:
-            f_row = finals.iloc[0]
-            st.success(
-                f"Finał {chosen_year}: **{f_row.get('winner_name', '—')}** pokonała "
-                f"**{f_row.get('loser_name', '—')}** ({f_row.get('score', '')})"
-            )
+        st.markdown("#### Drabinka i wyniki meczów")
+        rounds = t_year["round"].dropna().unique().tolist() if "round" in t_year.columns else []
+        for rnd in rounds:
+            rnd_df = t_year[t_year["round"] == rnd]
+            with st.expander(f"Runda: {rnd} ({len(rnd_df)} meczów)", expanded=(rnd in ("F", "SF"))):
+                for _, m in rnd_df.iterrows():
+                    w_ace, l_ace = m.get("w_ace"), m.get("l_ace")
+                    w_df, l_df = m.get("w_df"), m.get("l_df")
 
-        tab_bracket, tab_table = st.tabs(["Drabinka (wg rund)", "Pełna tabela wyników"])
-        with tab_bracket:
-            rounds = t_year["round"].dropna().unique().tolist() if "round" in t_year.columns else []
-            for rnd in rounds:
-                rnd_df = t_year[t_year["round"] == rnd]
-                with st.expander(f"Runda: {rnd} ({len(rnd_df)} meczów)", expanded=(rnd in ("F", "SF"))):
-                    for _, m in rnd_df.iterrows():
-                        w_ace = m.get("w_ace")
-                        l_ace = m.get("l_ace")
-                        w_df = m.get("w_df")
-                        l_df = m.get("l_df")
-                        stats_txt = ""
-                        if pd.notna(w_ace) and pd.notna(l_ace):
-                            stats_txt = (
-                                f" | Asy: {int(_safe_float(w_ace))}–{int(_safe_float(l_ace))}, "
-                                f"DF: {int(_safe_float(w_df))}–{int(_safe_float(l_df))}"
-                            )
-                        st.write(
-                            f"**{m.get('winner_name', '—')}** def. {m.get('loser_name', '—')} — "
-                            f"`{m.get('score', '')}`{stats_txt}"
-                        )
+                    parts = []
+                    if pd.notna(w_ace) and pd.notna(l_ace):
+                        parts.append(f"Asy: {int(_safe_float(w_ace))}–{int(_safe_float(l_ace))}")
+                    if pd.notna(w_df) and pd.notna(l_df):
+                        parts.append(f"DF: {int(_safe_float(w_df))}–{int(_safe_float(l_df))}")
+                    stats_txt = f"  |  {' · '.join(parts)}" if parts else ""
 
-        with tab_table:
+                    st.write(
+                        f"**{m.get('winner_name', '—')}** def. {m.get('loser_name', '—')} — "
+                        f"`{m.get('score', '')}`{stats_txt}"
+                    )
+
+        with st.expander("Pełna tabela wyników (CSV)", expanded=False):
             cols = [
                 c
                 for c in ["round", "winner_name", "loser_name", "score", "w_ace", "l_ace", "w_df", "l_df", "minutes"]
