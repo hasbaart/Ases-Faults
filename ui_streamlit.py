@@ -408,25 +408,36 @@ def render_coupon_tab() -> None:
         return
 
     total_odds = 1.0
-    rows = []
-    for idx, item in enumerate(coupon, start=1):
-        odds_val = _safe_float(item.get("odds"), 1.0)
-        total_odds *= odds_val
-        rows.append(
-            {
-                "#": idx,
-                "Turniej": item.get("tournament", ""),
-                "Mecz": f"{item.get('player_a', '')} vs {item.get('player_b', '')}",
-                "Dla kogo": item.get("target_scope", ""),
-                "Rynek": item.get("market", ""),
-                "Linia": f"Over {item.get('line', '')}",
-                "Kurs": f"{odds_val:.2f}",
-                "EV%": f"{_safe_float(item.get('ev_pct')):+.2f}%",
-            }
-        )
+    joint_prob = 1.0
+    sum_ev = 0.0
 
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.metric("Kurs łączny (AKO)", f"{total_odds:.2f}")
+    for idx, item in enumerate(coupon):
+        odds_val = max(1.01, _safe_float(item.get("odds"), 1.0))
+        prob_val = min(0.99, max(0.01, _safe_float(item.get("prob"), 0.5)))
+        ev_val = _safe_float(item.get("ev_pct"), 0.0)
+
+        total_odds *= odds_val
+        joint_prob *= prob_val
+        sum_ev += ev_val
+
+        match_txt = f"{item.get('player_a', '')} vs {item.get('player_b', '')}"
+        market_txt = f"{item.get('market', '')} · {item.get('target_scope', '')} · Over {item.get('line', '')}"
+
+        c_main, c_odds, c_ev, c_del = st.columns([5, 1.5, 1.5, 1])
+        c_main.markdown(f"**{idx + 1}. {match_txt}**  \n<span style='color:#94a3b8;font-size:0.85rem;'>{market_txt}</span>", unsafe_allow_html=True)
+        c_odds.metric("Kurs", f"{odds_val:.2f}")
+        c_ev.metric("EV", f"{ev_val:+.2f}%")
+        if c_del.button("Usuń", key=f"del_coupon_{idx}"):
+            coupon.pop(idx)
+            st.rerun()
+
+    st.divider()
+    coupon_ev_pct = (joint_prob * total_odds - 1.0) * 100.0
+
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Kurs kuponu (AKO)", f"{total_odds:.2f}")
+    s2.metric("EV kuponu", f"{coupon_ev_pct:+.2f}%")
+    s3.metric("Suma EV pozycji", f"{sum_ev:+.2f}%")
 
     c1, c2 = st.columns(2)
     if c1.button("Usuń ostatni"):
