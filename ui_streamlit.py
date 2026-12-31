@@ -703,16 +703,16 @@ def render_coupon_tab() -> None:
 
     total_odds = 1.0
     joint_prob = 1.0
-    sum_ev = 0.0
+    ev_list: list[float] = []
 
     for idx, item in enumerate(coupon):
         odds_val = max(1.01, _safe_float(item.get("odds"), 1.0))
         prob_val = min(0.99, max(0.01, _safe_float(item.get("prob"), 0.5)))
-        ev_val = _safe_float(item.get("ev_pct"), 0.0)
+        ev_val = _safe_float(item.get("ev_pct"), (prob_val * odds_val - 1.0) * 100.0)
 
         total_odds *= odds_val
         joint_prob *= prob_val
-        sum_ev += ev_val
+        ev_list.append(ev_val)
 
         match_txt = f"{item.get('player_a', '')} vs {item.get('player_b', '')}"
         market_txt = f"{item.get('market', '')} · {item.get('target_scope', '')} · Over {item.get('line', '')}"
@@ -731,11 +731,15 @@ def render_coupon_tab() -> None:
 
     st.divider()
     coupon_ev_pct = (joint_prob * total_odds - 1.0) * 100.0
+    avg_ev_pct = sum(ev_list) / len(ev_list) if ev_list else 0.0
+    fair_ako_odds = (1.0 / joint_prob) if joint_prob > 0 else 0.0
 
-    s1, s2, s3 = st.columns(3)
+    s1, s2, s3, s4 = st.columns(4)
     s1.metric("Kurs kuponu (AKO)", f"{total_odds:.2f}")
-    s2.metric("EV kuponu", f"{coupon_ev_pct:+.2f}%")
-    s3.metric("Suma EV pozycji", f"{sum_ev:+.2f}%")
+    s2.metric("P(AKO)", f"{joint_prob * 100.0:.2f}%")
+    s3.metric("EV kuponu (AKO)", f"{coupon_ev_pct:+.2f}%")
+    s4.metric("Śr. EV pozycji", f"{avg_ev_pct:+.2f}%")
+    st.caption(f"Fair AKO (z iloczynu P): **{fair_ako_odds:.2f}**")
 
     c1, c2 = st.columns(2)
     if c1.button("Usuń ostatni"):
