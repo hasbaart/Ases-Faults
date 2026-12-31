@@ -204,6 +204,78 @@ def compute_player_stats_from_history(
     }
 
 
+def compute_h2h_matches(
+    hist_df: pd.DataFrame,
+    player_a: str,
+    player_b: str,
+    surface: str = "",
+    surface_only: bool = False,
+) -> list[dict[str, str]]:
+    if hist_df.empty or not _norm_name(player_a) or not _norm_name(player_b):
+        return []
+
+    w_col = "winner_name" if "winner_name" in hist_df.columns else None
+    l_col = "loser_name" if "loser_name" in hist_df.columns else None
+    if not w_col or not l_col:
+        return []
+
+    df = hist_df.copy()
+    if surface_only and surface and "surface" in df.columns:
+        df = df[df["surface"].astype(str).str.lower() == surface.lower()]
+
+    out: list[dict[str, str]] = []
+    for _, r in df.iterrows():
+        w_name = str(r.get(w_col, "") or "")
+        l_name = str(r.get(l_col, "") or "")
+        ab_match = _matches_player(w_name, player_a) and _matches_player(l_name, player_b)
+        ba_match = _matches_player(w_name, player_b) and _matches_player(l_name, player_a)
+        if not (ab_match or ba_match):
+            continue
+
+        if ab_match:
+            ace_p1 = r.get("w_ace")
+            ace_p2 = r.get("l_ace")
+            df_p1 = r.get("w_df")
+            df_p2 = r.get("l_df")
+            winner_label = player_a
+        else:
+            ace_p1 = r.get("l_ace")
+            ace_p2 = r.get("w_ace")
+            df_p1 = r.get("l_df")
+            df_p2 = r.get("w_df")
+            winner_label = player_b
+
+        ace_txt = (
+            f"{int(_safe_float(ace_p1))}–{int(_safe_float(ace_p2))}"
+            if pd.notna(ace_p1) and pd.notna(ace_p2)
+            else "—"
+        )
+        df_txt = (
+            f"{int(_safe_float(df_p1))}–{int(_safe_float(df_p2))}"
+            if pd.notna(df_p1) and pd.notna(df_p2)
+            else "—"
+        )
+
+        date_val = str(r.get("tourney_date", "") or r.get("season_year", "") or "")
+        tourney_val = str(r.get("tourney_name", "") or "—")
+        surf_val = str(r.get("surface", "") or "—")
+        score_val = str(r.get("score", "") or "—")
+
+        out.append(
+            {
+                "Kiedy": date_val,
+                "Turniej": tourney_val,
+                "Nawierzchnia": surf_val,
+                "Zwyciężczyni": winner_label,
+                "Wynik": score_val,
+                "Asy (P1–P2)": ace_txt,
+                "DF (P1–P2)": df_txt,
+            }
+        )
+
+    return out
+
+
 def parse_pasted_matches(raw_text: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for line in (raw_text or "").splitlines():
@@ -520,6 +592,7 @@ def render_match_and_ev(
     selected_row: pd.Series | None,
     hist_df: pd.DataFrame,
     window: int,
+    h2h_surface_only: bool,
     parsed_pairs: list[tuple[str, str]],
 ) -> None:
     st.markdown("### Mecz dnia")
@@ -544,6 +617,22 @@ def render_match_and_ev(
     s2.metric("Asy — P2", "—" if stats_b["avg_aces"] is None else f"{stats_b['avg_aces']:.2f}")
     s3.metric("DF — P1", "—" if stats_a["avg_df"] is None else f"{stats_a['avg_df']:.2f}")
     s4.metric("DF — P2", "—" if stats_b["avg_df"] is None else f"{stats_b['avg_df']:.2f}")
+
+    st.markdown("### Head-to-Head")
+    h2h_rows = compute_h2h_matches(
+        hist_df,
+        player_a,
+        player_b,
+        surface=surface,
+        surface_only=h2h_surface_only,
+    )
+    if not h2h_rows:
+        scope_note = f" na {surface}" if h2h_surface_only else ""
+        st.caption(f"Liczba meczów H2H{scope_note}: **0** (brak bezpośrednich meczów w archiwum).")
+    else:
+        scope_note = f" na {surface}" if h2h_surface_only else ""
+        st.caption(f"Liczba meczów H2H{scope_note}: **{len(h2h_rows)}**")
+        st.dataframe(pd.DataFrame(h2h_rows), use_container_width=True, hide_index=True)
 
     st.markdown("### Proponowane")
     a_aces, b_aces = stats_a.get("avg_aces"), stats_b.get("avg_aces")
@@ -650,7 +739,7 @@ def main() -> None:
     hist_df = load_wta_history()
     daily_df = load_daily_matches()
 
-    selected_row, window, _h2h_surface_only, parsed_pairs = render_sidebar(reg_df, daily_df)
+    selected_row, window, h2h_surface_only, parsed_pairs = render_sidebar(reg_df, daily_df)
     coupon_count = len(st.session_state.get("coupon", []))
 
     if selected_row is not None:
@@ -672,7 +761,7 @@ def main() -> None:
 
         st.markdown("---")
 
-    render_match_and_ev(selected_row, hist_df, window, parsed_pairs)
+    render_match_and_ev(selected_row, hist_df, window, h2h_surface_only, parsed_pairs)
 
 
 if __name__ == "__main__":
