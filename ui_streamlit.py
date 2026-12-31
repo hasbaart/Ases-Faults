@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -42,10 +43,8 @@ def _player_match_key(name: str) -> tuple[str, str]:
         return ("", "")
     if len(parts) == 1:
         return (parts[0], "")
-    # Format "Burrage J" / "Kudiermietowa P"
     if len(parts[-1]) == 1:
         return (parts[0], parts[-1])
-    # Format "Jodie Burrage" / "Iga Swiatek"
     return (parts[-1], parts[0][0])
 
 
@@ -73,6 +72,13 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return float(val)
     except (TypeError, ValueError):
         return default
+
+
+def _suggest_line_half(avg_val: float | None) -> float | None:
+    if avg_val is None or pd.isna(avg_val):
+        return None
+    val = max(0.0, float(avg_val))
+    return math.floor(val) + 0.5
 
 
 @st.cache_data(ttl=3600)
@@ -539,6 +545,36 @@ def render_match_and_ev(
     s3.metric("DF — P1", "—" if stats_a["avg_df"] is None else f"{stats_a['avg_df']:.2f}")
     s4.metric("DF — P2", "—" if stats_b["avg_df"] is None else f"{stats_b['avg_df']:.2f}")
 
+    st.markdown("### Proponowane")
+    a_aces, b_aces = stats_a.get("avg_aces"), stats_b.get("avg_aces")
+    sum_aces = (
+        round(float(a_aces) + float(b_aces), 2)
+        if a_aces is not None and b_aces is not None
+        else None
+    )
+    a_df, b_df = stats_a.get("avg_df"), stats_b.get("avg_df")
+    sum_df = (
+        round(float(a_df) + float(b_df), 2)
+        if a_df is not None and b_df is not None
+        else None
+    )
+
+    p_rows = [
+        {
+            "Rynek": "Asy",
+            "P1 (Over)": "—" if _suggest_line_half(a_aces) is None else f"{_suggest_line_half(a_aces):.1f}",
+            "P2 (Over)": "—" if _suggest_line_half(b_aces) is None else f"{_suggest_line_half(b_aces):.1f}",
+            "Suma (Over)": "—" if _suggest_line_half(sum_aces) is None else f"{_suggest_line_half(sum_aces):.1f}",
+        },
+        {
+            "Rynek": "Podwójne błędy (DF)",
+            "P1 (Over)": "—" if _suggest_line_half(a_df) is None else f"{_suggest_line_half(a_df):.1f}",
+            "P2 (Over)": "—" if _suggest_line_half(b_df) is None else f"{_suggest_line_half(b_df):.1f}",
+            "Suma (Over)": "—" if _suggest_line_half(sum_df) is None else f"{_suggest_line_half(sum_df):.1f}",
+        },
+    ]
+    st.dataframe(pd.DataFrame(p_rows), use_container_width=True, hide_index=True)
+
     st.markdown("### Liczenie Fair Odds i EV%")
     market = st.radio("Rynek do wyceny", ["Asy", "Podwójne błędy (DF)"], horizontal=True)
 
@@ -565,7 +601,11 @@ def render_match_and_ev(
             else None
         )
     if ref_val is not None:
-        st.caption(f"Średnia referencyjna ({market}, ostatnie {window} na {surface}): **{ref_val:.2f}**")
+        prop_line = _suggest_line_half(ref_val)
+        st.caption(
+            f"Średnia referencyjna ({market}, ostatnie {window} na {surface}): **{ref_val:.2f}** "
+            f"| Proponowana linia: **{prop_line:.1f}**"
+        )
 
     c1, c2, c3 = st.columns(3)
     line = c1.number_input("Linia (over)", min_value=0.5, max_value=50.0, value=6.5, step=0.5)
