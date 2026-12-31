@@ -240,18 +240,41 @@ def render_sidebar(
     h2h_surface_only = st.sidebar.checkbox("H2H tylko na tej nawierzchni", value=False)
 
     st.sidebar.markdown("---")
+
+    # Kalendarz meczów z data/daily_matches.csv
+    filtered_daily = daily_df.copy()
+    if not daily_df.empty and "date" in daily_df.columns:
+        dates_avail = sorted(
+            [str(d).strip() for d in daily_df["date"].dropna().unique().tolist()]
+        )
+        default_date = (
+            pd.to_datetime(dates_avail[0]).date()
+            if dates_avail
+            else pd.to_datetime("2027-01-01").date()
+        )
+        selected_date = st.sidebar.date_input("Data meczów", value=default_date)
+        date_str = selected_date.isoformat()
+        filtered_daily = daily_df[
+            daily_df["date"].astype(str).str.strip() == date_str
+        ].copy()
+    else:
+        st.sidebar.date_input("Data meczów", value=pd.to_datetime("2027-01-01").date())
+
     st.sidebar.caption("Szybka wklejka dzisiejszych meczów (po 1 w linii: A vs B)")
     default_paste = ""
-    if not daily_df.empty and {"player_a", "player_b"}.issubset(daily_df.columns):
+    if not filtered_daily.empty and {"player_a", "player_b"}.issubset(filtered_daily.columns):
         default_paste = "\n".join(
             f"{r['player_a']} vs {r['player_b']}"
-            for _, r in daily_df.iterrows()
+            for _, r in filtered_daily.iterrows()
             if pd.notna(r.get("player_a")) and pd.notna(r.get("player_b"))
         )
+    elif daily_df.empty:
+        default_paste = "Iga Swiatek vs Elena Rybakina\nCoco Gauff vs Aryna Sabalenka"
+
     raw_matches = st.sidebar.text_area(
         "Lista na dziś",
-        value=default_paste or "Iga Swiatek vs Elena Rybakina\nCoco Gauff vs Aryna Sabalenka",
-        height=120,
+        value=default_paste,
+        height=140,
     )
     parsed_pairs = parse_pasted_matches(raw_matches)
 
@@ -260,7 +283,6 @@ def render_sidebar(
 
 def render_tournament_spec(selected_row: pd.Series, profiles_df: pd.DataFrame, hist_df: pd.DataFrame) -> None:
     t_name = str(selected_row["tournament"])
-    t_surface = str(selected_row["surface"])
     key = _norm_name(t_name)
 
     c1, c2, c3, c4 = st.columns(4)
@@ -424,7 +446,11 @@ def render_coupon_tab() -> None:
         market_txt = f"{item.get('market', '')} · {item.get('target_scope', '')} · Over {item.get('line', '')}"
 
         c_main, c_odds, c_ev, c_del = st.columns([5, 1.5, 1.5, 1])
-        c_main.markdown(f"**{idx + 1}. {match_txt}**  \n<span style='color:#94a3b8;font-size:0.85rem;'>{market_txt}</span>", unsafe_allow_html=True)
+        c_main.markdown(
+            f"**{idx + 1}. {match_txt}**  \n"
+            f"<span style='color:#94a3b8;font-size:0.85rem;'>{market_txt}</span>",
+            unsafe_allow_html=True,
+        )
         c_odds.metric("Kurs", f"{odds_val:.2f}")
         c_ev.metric("EV", f"{ev_val:+.2f}%")
         if c_del.button("Usuń", key=f"del_coupon_{idx}"):
@@ -462,7 +488,7 @@ def render_match_and_ev(
         chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", pair_labels, index=0)
         player_a, player_b = parsed_pairs[pair_labels.index(chosen_pair)]
     else:
-        st.info("Brak meczów na liście na dziś. Dodaj je w panelu bocznym.")
+        st.info("Brak meczów dla wybranej daty. Dodaj je w panelu bocznym.")
 
     surface = str(selected_row["surface"]) if selected_row is not None else "Hard"
     t_name = str(selected_row["tournament"]) if selected_row is not None else ""
