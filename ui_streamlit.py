@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import requests
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
@@ -16,6 +17,29 @@ PROFILE_PATH = DATA_DIR / "tournaments_profile.csv"
 DAILY_MATCHES_PATH = DATA_DIR / "daily_matches.csv"
 WTA_DIR = DATA_DIR / "wta"
 RESULTS_LOG_PATH = ROOT / "results_log.csv"
+
+CITY_COORDS: dict[str, tuple[str, float, float]] = {
+    "brisbane": ("Brisbane, AU", -27.4698, 153.0251),
+    "perth": ("Perth, AU", -31.9505, 115.8605),
+    "sydney": ("Sydney, AU", -33.8688, 151.2093),
+    "melbourne": ("Melbourne, AU", -37.8136, 144.9631),
+    "adelaide": ("Adelaide, AU", -34.9285, 138.6007),
+    "doha": ("Doha, QA", 25.2854, 51.5310),
+    "dubai": ("Dubai, AE", 25.2048, 55.2708),
+    "indian wells": ("Indian Wells, US", 33.7206, -116.3056),
+    "miami": ("Miami, US", 25.7617, -80.1918),
+    "madrid": ("Madrid, ES", 40.4168, -3.7038),
+    "rome": ("Rome, IT", 41.9028, 12.4964),
+    "paris": ("Paris, FR", 48.8566, 2.3522),
+    "berlin": ("Berlin, DE", 52.5200, 13.4050),
+    "london": ("London, UK", 51.5072, -0.1276),
+    "toronto": ("Toronto, CA", 43.6532, -79.3832),
+    "montreal": ("Montreal, CA", 45.5017, -73.5673),
+    "cincinnati": ("Mason / Cincinnati, US", 39.3459, -84.2655),
+    "new york": ("New York, US", 40.7501, -73.8456),
+    "beijing": ("Beijing, CN", 39.9042, 116.4074),
+    "wuhan": ("Wuhan, CN", 30.5928, 114.3055),
+}
 
 st.set_page_config(
     page_title="Ases-Faults — WTA Analytics",
@@ -79,6 +103,45 @@ def _suggest_line_half(avg_val: float | None) -> float | None:
         return None
     val = max(0.0, float(avg_val))
     return math.floor(val) + 0.5
+
+
+def _resolve_tournament_coords(selected_row: pd.Series) -> tuple[str, float, float] | None:
+    lat = selected_row.get("lat")
+    lon = selected_row.get("lon")
+    if pd.notna(lat) and pd.notna(lon):
+        city_lbl = str(selected_row.get("city") or selected_row.get("tournament") or "Lokalizacja")
+        return (city_lbl, _safe_float(lat), _safe_float(lon))
+
+    hay = " ".join(
+        str(selected_row.get(col) or "")
+        for col in ("city", "tournament", "notes")
+    )
+    hay_norm = _norm_name(hay)
+    for key, coords in CITY_COORDS.items():
+        if key in hay_norm:
+            return coords
+    return None
+
+
+@st.cache_data(ttl=1800)
+def fetch_weather_forecast(lat: float, lon: float) -> dict[str, Any] | None:
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "current": (
+            "temperature_2m,relative_humidity_2m,cloud_cover,"
+            "wind_speed_10m,wind_gusts_10m"
+        ),
+        "timezone": "auto",
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=8)
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload.get("current") or None
+    except Exception:
+        return None
 
 
 @st.cache_data(ttl=3600)
@@ -233,16 +296,12 @@ def compute_h2h_matches(
             continue
 
         if ab_match:
-            ace_p1 = r.get("w_ace")
-            ace_p2 = r.get("l_ace")
-            df_p1 = r.get("w_df")
-            df_p2 = r.get("l_df")
+            ace_p1, ace_p2 = r.get("w_ace"), r.get("l_ace")
+            df_p1, df_p2 = r.get("w_df"), r.get("l_df")
             winner_label = player_a
         else:
-            ace_p1 = r.get("l_ace")
-            ace_p2 = r.get("w_ace")
-            df_p1 = r.get("l_df")
-            df_p2 = r.get("w_df")
+            ace_p1, ace_p2 = r.get("l_ace"), r.get("w_ace")
+            df_p1, df_p2 = r.get("l_df"), r.get("w_df")
             winner_label = player_b
 
         ace_txt = (
@@ -257,17 +316,13 @@ def compute_h2h_matches(
         )
 
         date_val = str(r.get("tourney_date", "") or r.get("season_year", "") or "")
-        tourney_val = str(r.get("tourney_name", "") or "—")
-        surf_val = str(r.get("surface", "") or "—")
-        score_val = str(r.get("score", "") or "—")
-
         out.append(
             {
                 "Kiedy": date_val,
-                "Turniej": tourney_val,
-                "Nawierzchnia": surf_val,
+                "Turniej": str(r.get("tourney_name", "") or "—"),
+                "Nawierzchnia": str(r.get("surface", "") or "—"),
                 "Zwyciężczyni": winner_label,
-                "Wynik": score_val,
+                "Wynik": str(r.get("score", "") or "—"),
                 "Asy (P1–P2)": ace_txt,
                 "DF (P1–P2)": df_txt,
             }
@@ -457,6 +512,32 @@ def render_tournament_spec(selected_row: pd.Series, profiles_df: pd.DataFrame, h
     )
     s4.metric("Court tag", str(pm.get("court_tag", "—")) if pm is not None else "—")
 
+    st.markdown("#### Pogoda (lokalizacja kortu)")
+    indoor_val = str(selected_row.get("indoor", "")).strip().lower()
+    if indoor_val in ("yes", "true", "1", "tak", "indoor"):
+        st.caption("Kort halowy — warunki zewnętrzne mają minimalny wpływ na serwis.")
+
+    coords = _resolve_tournament_coords(selected_row)
+    if coords is None:
+        st.caption("Brak współrzędnych dla lokalizacji tego turnieju (dodaj `lat`/`lon` w rejestrze).")
+        return
+
+    city_lbl, lat, lon = coords
+    current = fetch_weather_forecast(lat, lon)
+    if not current:
+        st.caption(f"Nie udało się pobrać pogody dla **{city_lbl}**.")
+        return
+
+    w1, w2, w3, w4 = st.columns(4)
+    w1.metric("Temperatura", f"{_safe_float(current.get('temperature_2m')):.1f} °C")
+    w2.metric("Wiatr", f"{_safe_float(current.get('wind_speed_10m')):.0f} km/h")
+    w3.metric("Porywy", f"{_safe_float(current.get('wind_gusts_10m')):.0f} km/h")
+    w4.metric("Wilgotność", f"{_safe_float(current.get('relative_humidity_2m')):.0f}%")
+    st.caption(
+        f"Obszar: **{city_lbl}** · Zachmurzenie: "
+        f"**{_safe_float(current.get('cloud_cover')):.0f}%**"
+    )
+
 
 def render_tournament_history(selected_row: pd.Series, hist_df: pd.DataFrame) -> None:
     t_name = str(selected_row["tournament"])
@@ -626,11 +707,10 @@ def render_match_and_ev(
         surface=surface,
         surface_only=h2h_surface_only,
     )
+    scope_note = f" na {surface}" if h2h_surface_only else ""
     if not h2h_rows:
-        scope_note = f" na {surface}" if h2h_surface_only else ""
         st.caption(f"Liczba meczów H2H{scope_note}: **0** (brak bezpośrednich meczów w archiwum).")
     else:
-        scope_note = f" na {surface}" if h2h_surface_only else ""
         st.caption(f"Liczba meczów H2H{scope_note}: **{len(h2h_rows)}**")
         st.dataframe(pd.DataFrame(h2h_rows), use_container_width=True, hide_index=True)
 
