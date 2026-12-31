@@ -105,6 +105,10 @@ def _suggest_line_half(avg_val: float | None) -> float | None:
     return math.floor(val) + 0.5
 
 
+def _fmt_line(val: float | None) -> str:
+    return "—" if val is None else f"{val:.1f}"
+
+
 def _resolve_tournament_coords(selected_row: pd.Series) -> tuple[str, float, float] | None:
     lat = selected_row.get("lat")
     lon = selected_row.get("lon")
@@ -387,7 +391,7 @@ def render_coupon_badge(count: int) -> None:
 def render_sidebar(
     reg_df: pd.DataFrame,
     daily_df: pd.DataFrame,
-) -> tuple[pd.Series | None, int, bool, list[tuple[str, str]]]:
+) -> tuple[pd.Series | None, int, bool, list[dict[str, str]]]:
     st.sidebar.header("Turniej i filtry")
 
     selected_row: pd.Series | None = None
@@ -447,7 +451,80 @@ def render_sidebar(
     )
     parsed_pairs = parse_pasted_matches(raw_matches)
 
-    return selected_row, window, h2h_surface_only, parsed_pairs
+    meta_by_pair: dict[tuple[str, str], tuple[str, str]] = {}
+    if not filtered_daily.empty and {"player_a", "player_b"}.issubset(filtered_daily.columns):
+        for _, r in filtered_daily.iterrows():
+            key = (_norm_name(r.get("player_a", "")), _norm_name(r.get("player_b", "")))
+            meta_by_pair[key] = (
+                str(r.get("tournament", "") or ""),
+                str(r.get("start_cet", "") or ""),
+            )
+
+    matches_meta: list[dict[str, str]] = []
+    for a, b in parsed_pairs:
+        t_lbl, time_lbl = meta_by_pair.get((_norm_name(a), _norm_name(b)), ("", ""))
+        matches_meta.append(
+            {
+                "player_a": a,
+                "player_b": b,
+                "tournament": t_lbl,
+                "start_cet": time_lbl,
+            }
+        )
+
+    return selected_row, window, h2h_surface_only, matches_meta
+
+
+def render_today_matches_tab(
+    hist_df: pd.DataFrame,
+    surface: str,
+    window: int,
+    matches_meta: list[dict[str, str]],
+) -> None:
+    if not matches_meta:
+        st.info("Brak meczów na wybrany dzień. Dodaj je w panelu bocznym.")
+        return
+
+    selected_idx = int(st.session_state.get("selected_match_idx", 0))
+    selected_idx = max(0, min(selected_idx, len(matches_meta) - 1))
+
+    for idx, m in enumerate(matches_meta):
+        a, b = m["player_a"], m["player_b"]
+        sa = compute_player_stats_from_history(hist_df, a, surface=surface, window=window)
+        sb = compute_player_stats_from_history(hist_df, b, surface=surface, window=window)
+
+        a_aces, b_aces = sa.get("avg_aces"), sb.get("avg_aces")
+        a_df, b_df = sa.get("avg_df"), sb.get("avg_df")
+
+        sum_aces = round(float(a_aces) + float(b_aces), 2) if a_aces is not None and b_aces is not None else None
+        sum_df = round(float(a_df) + float(b_df), 2) if a_df is not None and b_df is not None else None
+
+        p_aces_1 = _fmt_line(_suggest_line_half(a_aces))
+        p_aces_2 = _fmt_line(_suggest_line_half(b_aces))
+        p_aces_sum = _fmt_line(_suggest_line_half(sum_aces))
+
+        p_df_1 = _fmt_line(_suggest_line_half(a_df))
+        p_df_2 = _fmt_line(_suggest_line_half(b_df))
+        p_df_sum = _fmt_line(_suggest_line_half(sum_df))
+
+        header_bits = [f"**{idx + 1}. {a} vs {b}**"]
+        if m.get("start_cet"):
+            header_bits.append(f"`{m['start_cet']}`")
+        if m.get("tournament"):
+            header_bits.append(f"*{m['tournament']}*")
+
+        with st.container(border=True):
+            c_title, c_btn = st.columns([5, 1.5])
+            c_title.markdown(" · ".join(header_bits))
+            btn_label = "Wybrany" if idx == selected_idx else "Wybierz"
+            if c_btn.button(btn_label, key=f"pick_today_{idx}", disabled=(idx == selected_idx)):
+                st.session_state["selected_match_idx"] = idx
+                st.rerun()
+
+            st.caption(
+                f"Asy (Over): P1 **{p_aces_1}** | P2 **{p_aces_2}** | Suma **{p_aces_sum}**  ·  "
+                f"DF (Over): P1 **{p_df_1}** | P2 **{p_df_2}** | Suma **{p_df_sum}**"
+            )
 
 
 def render_tournament_spec(selected_row: pd.Series, profiles_df: pd.DataFrame, hist_df: pd.DataFrame) -> None:
@@ -674,15 +751,19 @@ def render_match_and_ev(
     hist_df: pd.DataFrame,
     window: int,
     h2h_surface_only: bool,
-    parsed_pairs: list[tuple[str, str]],
+    matches_meta: list[dict[str, str]],
 ) -> None:
     st.markdown("### Mecz dnia")
 
-    pair_labels = [f"{a} vs {b}" for a, b in parsed_pairs]
+    pair_labels = [f"{m['player_a']} vs {m['player_b']}" for m in matches_meta]
     player_a, player_b = ("", "")
     if pair_labels:
-        chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", pair_labels, index=0)
-        player_a, player_b = parsed_pairs[pair_labels.index(chosen_pair)]
+        saved_idx = int(st.session_state.get("selected_match_idx", 0))
+        saved_idx = max(0, min(saved_idx, len(pair_labels) - 1))
+        chosen_pair = st.selectbox("Wybierz mecz z listy na dziś", pair_labels, index=saved_idx)
+        chosen_idx = pair_labels.index(chosen_pair)
+        st.session_state["selected_match_idx"] = chosen_idx
+        player_a, player_b = matches_meta[chosen_idx]["player_a"], matches_meta[chosen_idx]["player_b"]
     else:
         st.info("Brak meczów dla wybranej daty. Dodaj je w panelu bocznym.")
 
@@ -731,15 +812,15 @@ def render_match_and_ev(
     p_rows = [
         {
             "Rynek": "Asy",
-            "P1 (Over)": "—" if _suggest_line_half(a_aces) is None else f"{_suggest_line_half(a_aces):.1f}",
-            "P2 (Over)": "—" if _suggest_line_half(b_aces) is None else f"{_suggest_line_half(b_aces):.1f}",
-            "Suma (Over)": "—" if _suggest_line_half(sum_aces) is None else f"{_suggest_line_half(sum_aces):.1f}",
+            "P1 (Over)": _fmt_line(_suggest_line_half(a_aces)),
+            "P2 (Over)": _fmt_line(_suggest_line_half(b_aces)),
+            "Suma (Over)": _fmt_line(_suggest_line_half(sum_aces)),
         },
         {
             "Rynek": "Podwójne błędy (DF)",
-            "P1 (Over)": "—" if _suggest_line_half(a_df) is None else f"{_suggest_line_half(a_df):.1f}",
-            "P2 (Over)": "—" if _suggest_line_half(b_df) is None else f"{_suggest_line_half(b_df):.1f}",
-            "Suma (Over)": "—" if _suggest_line_half(sum_df) is None else f"{_suggest_line_half(sum_df):.1f}",
+            "P1 (Over)": _fmt_line(_suggest_line_half(a_df)),
+            "P2 (Over)": _fmt_line(_suggest_line_half(b_df)),
+            "Suma (Over)": _fmt_line(_suggest_line_half(sum_df)),
         },
     ]
     st.dataframe(pd.DataFrame(p_rows), use_container_width=True, hide_index=True)
@@ -819,18 +900,20 @@ def main() -> None:
     hist_df = load_wta_history()
     daily_df = load_daily_matches()
 
-    selected_row, window, h2h_surface_only, parsed_pairs = render_sidebar(reg_df, daily_df)
+    selected_row, window, h2h_surface_only, matches_meta = render_sidebar(reg_df, daily_df)
     coupon_count = len(st.session_state.get("coupon", []))
+    surface = str(selected_row["surface"]) if selected_row is not None else "Hard"
 
     if selected_row is not None:
         t_name = str(selected_row["tournament"])
-        t_surface = str(selected_row["surface"])
         t_start = str(selected_row["typical_start"])
-        st.subheader(f"{t_name} — {t_surface} (start ok. {t_start})")
+        st.subheader(f"{t_name} — {surface} (start ok. {t_start})")
 
-        tab_spec, tab_hist, tab_coupon = st.tabs(
-            ["Specyfikacja kortu", "Historia turnieju", "Kupon"]
+        tab_today, tab_spec, tab_hist, tab_coupon = st.tabs(
+            ["Mecze na dziś", "Specyfikacja kortu", "Historia turnieju", "Kupon"]
         )
+        with tab_today:
+            render_today_matches_tab(hist_df, surface, window, matches_meta)
         with tab_spec:
             render_tournament_spec(selected_row, profiles_df, hist_df)
         with tab_hist:
@@ -840,8 +923,11 @@ def main() -> None:
             render_coupon_tab()
 
         st.markdown("---")
+    else:
+        render_today_matches_tab(hist_df, surface, window, matches_meta)
+        st.markdown("---")
 
-    render_match_and_ev(selected_row, hist_df, window, h2h_surface_only, parsed_pairs)
+    render_match_and_ev(selected_row, hist_df, window, h2h_surface_only, matches_meta)
 
 
 if __name__ == "__main__":
