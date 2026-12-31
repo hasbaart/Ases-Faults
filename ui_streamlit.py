@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +22,48 @@ st.set_page_config(
 )
 
 
+def _strip_accents(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _norm_name(name: str) -> str:
-    s = str(name or "").lower().strip()
+    s = _strip_accents(str(name or "").lower().strip())
     for ch in ("'", "’", "-", "_", ".", ","):
         s = s.replace(ch, " ")
     return " ".join(s.split())
+
+
+def _player_match_key(name: str) -> tuple[str, str]:
+    """Zwraca (nazwisko, pierwsza_litera_imienia) dla dopasowania inicjałów."""
+    norm = _norm_name(name)
+    parts = norm.split()
+    if not parts:
+        return ("", "")
+    if len(parts) == 1:
+        return (parts[0], "")
+    # Format "Burrage J" / "Kudiermietowa P"
+    if len(parts[-1]) == 1:
+        return (parts[0], parts[-1])
+    # Format "Jodie Burrage" / "Iga Swiatek"
+    return (parts[-1], parts[0][0])
+
+
+def _matches_player(candidate_name: str, target_name: str) -> bool:
+    cand_norm = _norm_name(candidate_name)
+    targ_norm = _norm_name(target_name)
+    if not cand_norm or not targ_norm:
+        return False
+    if cand_norm == targ_norm:
+        return True
+
+    c_last, c_init = _player_match_key(candidate_name)
+    t_last, t_init = _player_match_key(target_name)
+    if not c_last or c_last != t_last:
+        return False
+    if c_init and t_init:
+        return c_init == t_init
+    return True
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -118,8 +156,7 @@ def compute_player_stats_from_history(
     surface: str = "",
     window: int = 10,
 ) -> dict[str, Any]:
-    target = _norm_name(player_name)
-    if hist_df.empty or not target:
+    if hist_df.empty or not _norm_name(player_name):
         return {"matches": 0, "avg_aces": None, "avg_df": None}
 
     w_col = "winner_name" if "winner_name" in hist_df.columns else None
@@ -133,12 +170,12 @@ def compute_player_stats_from_history(
         if not surf_sub.empty:
             df = surf_sub
 
-    w_mask = df[w_col].fillna("").apply(_norm_name) == target
-    l_mask = df[l_col].fillna("").apply(_norm_name) == target
+    w_mask = df[w_col].fillna("").apply(lambda x: _matches_player(x, player_name))
+    l_mask = df[l_col].fillna("").apply(lambda x: _matches_player(x, player_name))
 
     rows: list[tuple[float | None, float | None]] = []
     for _, r in df[w_mask | l_mask].iterrows():
-        is_w = _norm_name(r.get(w_col, "")) == target
+        is_w = _matches_player(r.get(w_col, ""), player_name)
         ace_val = r.get("w_ace" if is_w else "l_ace")
         df_val = r.get("w_df" if is_w else "l_df")
         rows.append(
@@ -241,7 +278,6 @@ def render_sidebar(
 
     st.sidebar.markdown("---")
 
-    # Kalendarz meczów z data/daily_matches.csv
     filtered_daily = daily_df.copy()
     if not daily_df.empty and "date" in daily_df.columns:
         dates_avail = sorted(
